@@ -1,0 +1,32 @@
+name = "bedrock-openai-proxy"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+# --- General ---
+# Default Model ID 
+DEFAULT_MODEL = "claude-sonnet-4"
+ENABLE_STREAMING = true
+DEBUG_LOG = true
+# API_KEY = "sk-..."          # Optional: Protect your worker with this key (Client must send generic Bearer token)
+
+# --- Official AWS Mode ---
+AWS_REGION = "us-east-1"
+# AWS_ACCESS_KEY_ID = ""      # Set via `wrangler secret put AWS_ACCESS_KEY_ID`
+# AWS_SECRET_ACCESS_KEY = ""  # Set via `wrangler secret put AWS_SECRET_ACCESS_KEY`
+
+# --- Proxy Mode (Optional) ---
+# PROXY_ENDPOINT = "https://your-proxy-domain.com"
+# PROXY_API_KEY = ""          # Set via `wrangler secret put PROXY_API_KEY`
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+persist = true
+invocation_logs = true
+
+[observability.traces]
+enabled = false
+persist = true
+head_sampling_rate = 1
