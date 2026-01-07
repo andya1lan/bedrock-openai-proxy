@@ -35,14 +35,11 @@ export class Config {
   }
 
   get enableStreaming(): boolean {
-    const val = this.env.ENABLE_STREAMING;
-    if (typeof val === 'boolean') return val;
-    if (typeof val === 'string') return val.toLowerCase() !== 'false';
-    return true; // Default to true
+    return this.env.ENABLE_STREAMING === true;
   }
   
   get debugLog(): boolean {
-    return this.env.DEBUG_LOG === 'true';
+    return this.env.DEBUG_LOG === true;
   }
 
   mapModel(openaiModel: string): string {

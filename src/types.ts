@@ -5,8 +5,8 @@ export interface Env {
   PROXY_ENDPOINT?: string;
   PROXY_API_KEY?: string;
   DEFAULT_MODEL?: string;
-  ENABLE_STREAMING?: string | boolean; // "true" or "false" or boolean
-  DEBUG_LOG?: string;
+  ENABLE_STREAMING?: boolean;
+  DEBUG_LOG?: boolean;
   API_KEY?: string; // Client-side API Key for protection
 }
 
