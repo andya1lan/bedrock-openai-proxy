@@ -336,4 +336,24 @@ export class Converter {
         usage
     };
   }
+  bedrockToOpenaiModelList(bedrockData: any): any {
+    const models = [];
+    if (bedrockData.modelSummaries) {
+        for (const m of bedrockData.modelSummaries) {
+            models.push({
+                id: m.modelId,
+                object: "model",
+                created: Math.floor(Date.now() / 1000),
+                owned_by: m.providerName || "aws-bedrock",
+                permission: [],
+                root: m.modelId,
+                parent: null
+            });
+        }
+    }
+    return {
+        object: "list",
+        data: models
+    };
+  }
 }

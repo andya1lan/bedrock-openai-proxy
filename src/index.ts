@@ -91,6 +91,46 @@ export default {
       }
     }
 
+    if (url.pathname === '/v1/models' && request.method === 'GET') {
+        const config = new Config(env);
+        // Security Check
+        if (env.API_KEY) {
+            const authHeader = request.headers.get('Authorization');
+            const expectedAuth = `Bearer ${env.API_KEY}`;
+            if (!authHeader || authHeader !== expectedAuth) {
+                return new Response(JSON.stringify({ error: { message: 'Invalid API Key', type: 'authentication_error' } }), {
+                    status: 401,
+                    headers: { 'Content-Type': 'application/json' }
+                });
+            }
+        }
+
+        try {
+            const auth = new Auth(config);
+            const converter = new Converter(config);
+            const bedrock = new BedrockService(config, auth, converter);
+
+            const bedrockData = await bedrock.listModels();
+            const openaiData = converter.bedrockToOpenaiModelList(bedrockData);
+
+            return new Response(JSON.stringify(openaiData), {
+                headers: { 
+                    'Content-Type': 'application/json',
+                    'Access-Control-Allow-Origin': '*'
+                }
+            });
+        } catch (e) {
+            console.error('ListModels Error:', e);
+             return new Response(JSON.stringify({ error: { message: (e as Error).message, type: 'server_error' } }), {
+                status: 500,
+                headers: { 
+                    'Content-Type': 'application/json',
+                    'Access-Control-Allow-Origin': '*'
+                }
+            });
+        }
+    }
+
     return new Response('Not Found', { status: 404 });
   },
 };

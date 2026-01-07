@@ -8,7 +8,7 @@ export class Auth {
     this.config = config;
   }
 
-  async signRequest(url: string, options: RequestInit): Promise<RequestInit> {
+  async signRequest(url: string, options: RequestInit, serviceOverride?: string): Promise<RequestInit> {
     // If Proxy Mode is active (endpoint is set), use Bearer Token
     if (this.config.proxyEndpoint) {
       const headers = new Headers(options.headers);
@@ -30,7 +30,7 @@ export class Auth {
       accessKeyId: this.config.accessKeyId,
       secretAccessKey: this.config.secretAccessKey,
       region: this.config.awsRegion,
-      service: 'bedrock',
+      service: serviceOverride || 'bedrock',
     });
 
     const signed = await client.sign(url, options);

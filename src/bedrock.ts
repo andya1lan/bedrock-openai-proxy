@@ -281,4 +281,41 @@ export class BedrockService {
     });
   }
 
+  async listModels(): Promise<any> {
+      let url: string;
+      if (this.config.proxyEndpoint) {
+          const baseUrl = this.config.proxyEndpoint.replace(/\/$/, "");
+          // Try to use Bedrock's ListFoundationModels endpoint structure
+          url = `${baseUrl}/foundation-models`;
+      } else {
+          url = `https://bedrock.${this.config.awsRegion}.amazonaws.com/foundation-models`;
+      }
+
+      if (this.config.debugLog) {
+          console.log(`[BedrockService] Listing Models from URL: ${url}`);
+      }
+
+      const headers = new Headers({
+          'Content-Type': 'application/json',
+      });
+
+      const signedOptions = await this.auth.signRequest(url, {
+          method: 'GET',
+          headers: headers,
+      }, 'bedrock'); // Service name 'bedrock' for control plane (vs bedrock-runtime)
+
+      const response = await shadowFetch(url, signedOptions);
+
+      if (!response.ok) {
+          const errText = await response.text();
+          throw new Error(`Bedrock ListModels Error ${response.status}: ${errText}`);
+      }
+
+      const data = await response.json();
+      if (this.config.debugLog) {
+          console.log(`[BedrockService] listModels response:`, JSON.stringify(data, null, 2));
+      }
+      return data;
+  }
+
 }
