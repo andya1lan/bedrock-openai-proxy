@@ -1,0 +1,138 @@
+import { Env, OpenAIRequest } from './types';
+import { Config } from './config';
+import { Auth } from './auth';
+import { Converter } from './converter';
+import { BedrockService } from './bedrock';
+import { StreamOptimizer } from './optimizer';
+
+export default {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const url = new URL(request.url);
+
+    // Handle Preflight
+    if (request.method === 'OPTIONS') {
+      return new Response(null, {
+        headers: {
+          'Access-Control-Allow-Origin': '*',
+          'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+          'Access-Control-Allow-Headers': '*',
+        },
+      });
+    }
+
+    if (url.pathname === '/v1/chat/completions' && request.method === 'POST') {
+      // Security Check
+      if (env.API_KEY) {
+        const authHeader = request.headers.get('Authorization');
+        const expectedAuth = `Bearer ${env.API_KEY}`;
+        if (!authHeader || authHeader !== expectedAuth) {
+            return new Response(JSON.stringify({ error: { message: 'Invalid API Key', type: 'authentication_error' } }), {
+                status: 401,
+                headers: { 
+                  'Content-Type': 'application/json',
+                  'Access-Control-Allow-Origin': '*'
+                }
+            });
+        }
+      }
+
+      try {
+        const config = new Config(env);
+        const auth = new Auth(config); // Pass config, Auth will handle Logic internally
+        const converter = new Converter(config);
+        const bedrock = new BedrockService(config, auth, converter);
+        const optimizer = new StreamOptimizer(config);
+
+        const body: OpenAIRequest = await request.json();
+        
+        // Determine Streaming Mode
+        const clientStream = body.stream === true;
+        const upstreamStream = clientStream && config.enableStreaming;
+        
+        // Convert Request
+        const bedrockReq = await converter.openaiToBedrockRequest(body);
+        
+        // Call Bedrock
+        let response = await bedrock.call(bedrockReq, upstreamStream);
+        
+        // Handle Response
+        if (clientStream) {
+            // If Client wants stream
+            if (upstreamStream) {
+                // Upstream is streaming (SSE from BedrockService because we parsed EventStream)
+                // Optimize it
+                response = optimizer.transform(response);
+            } else {
+                // Upstream is NOT streaming (JSON) but Client wants Stream
+                // We need to fake it
+                const json = await response.json();
+                response = simulateStream(json);
+            }
+            
+            // Allow CORS
+            response.headers.set('Access-Control-Allow-Origin', '*');
+            response.headers.set('Content-Type', 'text/event-stream');
+            return response;
+        } else {
+            // Non-stream
+            response.headers.set('Access-Control-Allow-Origin', '*');
+            return response;
+        }
+
+      } catch (e) {
+        console.error('Worker Error:', e);
+        return new Response(JSON.stringify({ error: { message: (e as Error).message, type: 'server_error' } }), {
+          status: 500,
+          headers: { 
+              'Content-Type': 'application/json',
+              'Access-Control-Allow-Origin': '*'
+          }
+        });
+      }
+    }
+
+    return new Response('Not Found', { status: 404 });
+  },
+};
+
+function simulateStream(json: any): Response {
+    const { readable, writable } = new TransformStream();
+    const writer = writable.getWriter();
+    const encoder = new TextEncoder();
+    
+    (async () => {
+        // First chunk with role?
+        const id = json.id || `chatcmpl-${Date.now()}`;
+        const model = json.model;
+        
+        // Chunk 1: Role (Optional, OpenAI usually sends role in first delta)
+        const roleChunk = {
+            id, object: 'chat.completion.chunk', created: Math.floor(Date.now()/1000), model,
+            choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }]
+        };
+        await writer.write(encoder.encode(`data: ${JSON.stringify(roleChunk)}\n\n`));
+        
+        // Chunk 2: Content
+        const content = json.choices?.[0]?.message?.content || '';
+        if (content) {
+            const contentChunk = {
+                id, object: 'chat.completion.chunk', created: Math.floor(Date.now()/1000), model,
+                choices: [{ index: 0, delta: { content }, finish_reason: null }]
+            };
+            await writer.write(encoder.encode(`data: ${JSON.stringify(contentChunk)}\n\n`));
+        }
+        
+        // Chunk 3: Finish
+        const finishChunk = {
+             id, object: 'chat.completion.chunk', created: Math.floor(Date.now()/1000), model,
+             choices: [{ index: 0, delta: {}, finish_reason: 'stop' }]
+        };
+        await writer.write(encoder.encode(`data: ${JSON.stringify(finishChunk)}\n\n`));
+        await writer.write(encoder.encode('data: [DONE]\n\n'));
+        await writer.close();
+    })();
+
+    return new Response(readable, {
+        headers: { 'Content-Type': 'text/event-stream' }
+    });
+}
