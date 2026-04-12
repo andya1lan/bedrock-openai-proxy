@@ -180,11 +180,13 @@ export default {
 
       } catch (e) {
         console.error('Worker Error (Anthropic):', e);
+        const msg = (e as Error).message;
+        const isValidation = msg.includes('is required') || msg.includes('must be');
         return new Response(JSON.stringify({
           type: 'error',
-          error: { type: 'api_error', message: (e as Error).message }
+          error: { type: isValidation ? 'invalid_request_error' : 'api_error', message: msg }
         }), {
-          status: 500,
+          status: isValidation ? 400 : 500,
           headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' }
         });
       }
