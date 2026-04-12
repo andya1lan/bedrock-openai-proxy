@@ -340,6 +340,12 @@ export class Converter {
 
   anthropicToBedrockRequest(req: AnthropicRequest): BedrockConverseRequest {
     if (this.config.debugLog) console.log('[Converter] Incoming Anthropic Request:', JSON.stringify(req, null, 2));
+
+    // Validate required fields
+    if (!req.max_tokens || req.max_tokens <= 0) {
+      throw new Error('max_tokens is required and must be greater than 0');
+    }
+
     const modelId = this.config.mapModel(req.model);
 
     // System
