@@ -135,8 +135,10 @@ export default {
     if (url.pathname === '/v1/messages' && request.method === 'POST') {
       // Security Check
       if (env.API_KEY) {
-        const apiKey = request.headers.get('x-api-key') || request.headers.get('Authorization')?.replace('Bearer ', '');
-        if (!apiKey || apiKey !== env.API_KEY) {
+        const xApiKey = request.headers.get('x-api-key');
+        const authHeader = request.headers.get('Authorization');
+        const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null;
+        if (xApiKey !== env.API_KEY && bearerToken !== env.API_KEY) {
           return new Response(JSON.stringify({ type: 'error', error: { type: 'authentication_error', message: 'Invalid API Key' } }), {
             status: 401,
             headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' }
@@ -159,7 +161,7 @@ export default {
         const bedrockReq = converter.anthropicToBedrockRequest(body);
 
         // Call Bedrock with Anthropic-format output
-        let response = await bedrock.callForAnthropic(bedrockReq, upstreamStream);
+        let response = await bedrock.callForAnthropic(bedrockReq, upstreamStream, body.model);
 
         if (clientStream) {
           if (!upstreamStream) {
