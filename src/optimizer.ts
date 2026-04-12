@@ -99,7 +99,7 @@ export class StreamOptimizer {
           const avgChunkSize = recentChunkSizes.reduce((a, b) => a + b, 0) / recentChunkSizes.length;
 
           if (fastOutputMode) {
-            currentDelay = Math.max(this.minDelay, this.fastOutputDelay);
+            currentDelay = this.fastOutputDelay;
           } else {
             currentDelay = this.adaptDelay(avgChunkSize, timeSinceLastChunk, isStreamEnding);
           }
@@ -128,7 +128,7 @@ export class StreamOptimizer {
 
   adaptDelay(chunkSize: number, timeSinceLastChunk: number, isStreamEnding: boolean): number {
     if (chunkSize <= 0) return this.minDelay;
-    if (isStreamEnding) return Math.max(this.minDelay, this.finalLowDelay);
+    if (isStreamEnding) return this.finalLowDelay;
 
     const sizeInverseFactor = 1 + Math.log(1 + Math.min(chunkSize, 200)) / Math.log(20);
     const normalizedSizeFactor = 1 / Math.max(0.5, Math.min(2.0, sizeInverseFactor));
@@ -154,7 +154,7 @@ export class StreamOptimizer {
     for (let i = 0; i < text.length; i++) {
       await writer.write(encoder.encode(buildChunk(text[i])));
       if (i < text.length - 1 && delay > 0) {
-        const actualDelay = isStreamEnding ? Math.max(this.minDelay, this.finalLowDelay) : delay;
+        const actualDelay = isStreamEnding ? this.finalLowDelay : delay;
         await new Promise(resolve => setTimeout(resolve, actualDelay));
       }
     }

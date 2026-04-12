@@ -47,7 +47,9 @@ export class BedrockService {
 
     if (!response.ok) {
       const errText = await response.text();
-      throw new Error(`Bedrock API Error ${response.status}: ${errText}`);
+      const err: any = new Error(`Bedrock API Error ${response.status}: ${errText}`);
+      err.status = response.status;
+      throw err;
     }
 
     if (stream) {
@@ -233,7 +235,9 @@ export class BedrockService {
     if (!response.ok) {
         // Try to read error body
         const errText = await response.text();
-        throw new Error(`Bedrock API Error ${response.status}: ${errText}`);
+        const err: any = new Error(`Bedrock API Error ${response.status}: ${errText}`);
+        err.status = response.status;
+        throw err;
     }
 
     // Handle Streaming Repsonse (EventStream)

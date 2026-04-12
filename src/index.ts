@@ -164,8 +164,8 @@ export default {
         if (clientStream) {
           if (!upstreamStream) {
             // Client wants stream but upstream isn't streaming — simulate
-            const json = await response.json();
-            const anthropicResp = converter.bedrockToAnthropicResponse(json, bedrockReq.modelId);
+            // callForAnthropic already returns Anthropic-format JSON, pass directly
+            const anthropicResp = await response.json();
             response = bedrock.simulateAnthropicStream(anthropicResp);
           }
           // Apply stream optimizer (typewriter effect)
@@ -178,15 +178,16 @@ export default {
         response.headers.set('Access-Control-Allow-Origin', '*');
         return response;
 
-      } catch (e) {
+      } catch (e: any) {
         console.error('Worker Error (Anthropic):', e);
-        const msg = (e as Error).message;
+        const msg = e.message || String(e);
         const isValidation = msg.includes('is required') || msg.includes('must be');
+        const status = isValidation ? 400 : (e.status || 500);
         return new Response(JSON.stringify({
           type: 'error',
           error: { type: isValidation ? 'invalid_request_error' : 'api_error', message: msg }
         }), {
-          status: isValidation ? 400 : 500,
+          status,
           headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' }
         });
       }

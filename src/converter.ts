@@ -398,6 +398,7 @@ export class Converter {
         } else if (req.tool_choice.type === 'tool') {
           toolConfig.toolChoice = { tool: { name: req.tool_choice.name } };
         }
+        // "none": intentionally omit toolChoice — tools are available but model won't be forced to use them
       }
     }
 
@@ -428,6 +429,9 @@ export class Converter {
           blocks.push({ text: part.text });
           break;
         case 'image':
+          if (part.source.type !== 'base64') {
+            throw new Error(`Unsupported image source type "${part.source.type}": only "base64" is supported`);
+          }
           blocks.push({
             image: {
               format: part.source.media_type.split('/')[1] || 'jpeg',

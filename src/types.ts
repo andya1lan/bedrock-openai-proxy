@@ -59,7 +59,7 @@ export interface AnthropicMessage {
 
 export type AnthropicContentBlock =
   | { type: 'text'; text: string }
-  | { type: 'image'; source: { type: 'base64'; media_type: string; data: string } }
+  | { type: 'image'; source: { type: 'base64'; media_type: string; data: string } | { type: 'url'; url: string } }
   | { type: 'tool_use'; id: string; name: string; input: any }
   | { type: 'tool_result'; tool_use_id: string; content?: string | AnthropicContentBlock[]; is_error?: boolean };
 
@@ -75,9 +75,11 @@ export interface AnthropicTool {
   input_schema: any;
 }
 
+// "none" means do not use any tools (omit toolChoice from Bedrock request)
 export type AnthropicToolChoice =
   | { type: 'auto' }
   | { type: 'any' }
+  | { type: 'none' }
   | { type: 'tool'; name: string };
 
 // Bedrock Converse Types (Simplified)
