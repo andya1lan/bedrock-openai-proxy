@@ -463,6 +463,8 @@ export class Converter {
             }
           });
           break;
+        default:
+          throw new Error(`Unsupported content block type "${(part as any).type}" in message content`);
       }
     }
     return blocks;
