@@ -87,6 +87,7 @@ export class BedrockService {
     let buffer: any = new Uint8Array(0);
     const msgId = `msg_${Date.now()}`;
     const startedBlocks = new Set<number>(); // Track which content block indices have been started
+    let stashedFinalEvents: { event: string; data: any }[] = []; // Buffer message_delta/message_stop until metadata arrives
 
     try {
       while (true) {
@@ -138,7 +139,28 @@ export class BedrockService {
 
                 const sseEvents = this.converter.bedrockToAnthropicStreamEvents(wrappedEvent, modelId, msgId);
                 for (const sse of sseEvents) {
-                  await writer.write(encoder.encode(`event: ${sse.event}\ndata: ${JSON.stringify(sse.data)}\n\n`));
+                  if (sse.event === 'message_delta' || sse.event === 'message_stop') {
+                    // Stash terminal events so trailing metadata can be merged
+                    stashedFinalEvents.push(sse);
+                  } else {
+                    await writer.write(encoder.encode(`event: ${sse.event}\ndata: ${JSON.stringify(sse.data)}\n\n`));
+                  }
+                }
+
+                // If we received a metadata event and have stashed final events, merge usage
+                if (eventType === 'metadata' && stashedFinalEvents.length > 0) {
+                  for (const stashed of stashedFinalEvents) {
+                    if (stashed.event === 'message_delta' && eventJson.usage) {
+                      stashed.data.usage = {
+                        input_tokens: eventJson.usage.inputTokens || stashed.data.usage?.input_tokens || 0,
+                        output_tokens: eventJson.usage.outputTokens || stashed.data.usage?.output_tokens || 0,
+                      };
+                    }
+                  }
+                  for (const stashed of stashedFinalEvents) {
+                    await writer.write(encoder.encode(`event: ${stashed.event}\ndata: ${JSON.stringify(stashed.data)}\n\n`));
+                  }
+                  stashedFinalEvents = [];
                 }
               }
             } else if (headers[':message-type'] === 'exception') {
@@ -149,6 +171,11 @@ export class BedrockService {
           }
         }
       }
+      // Flush any stashed final events that weren't followed by a metadata event
+      for (const stashed of stashedFinalEvents) {
+        await writer.write(encoder.encode(`event: ${stashed.event}\ndata: ${JSON.stringify(stashed.data)}\n\n`));
+      }
+      stashedFinalEvents = [];
     } catch (e) {
       console.error("Anthropic EventStream processing error", e);
       await writer.write(encoder.encode(`event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'api_error', message: (e as Error).message } })}\n\n`));
