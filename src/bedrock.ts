@@ -119,15 +119,15 @@ export class BedrockService {
                   startedBlocks.add(eventJson.contentBlockIndex ?? 0);
                 }
 
-                // Auto-synthesize content_block_start if Bedrock skipped it
+                // Auto-synthesize content_block_start only for text deltas if Bedrock skipped it.
+                // Do not synthesize tool_use blocks here, because inventing an id/name breaks
+                // correlation with the original Bedrock toolUseId.
                 if (eventType === 'contentBlockDelta') {
                   const idx = eventJson.contentBlockIndex ?? 0;
-                  if (!startedBlocks.has(idx)) {
+                  const isToolUse = !!eventJson.delta?.toolUse;
+                  if (!startedBlocks.has(idx) && !isToolUse) {
                     startedBlocks.add(idx);
-                    const isToolUse = !!eventJson.delta?.toolUse;
-                    const syntheticBlock = isToolUse
-                      ? { type: 'tool_use', id: `tooluse_${Date.now()}`, name: '', input: {} }
-                      : { type: 'text', text: '' };
+                    const syntheticBlock = { type: 'text', text: '' };
                     await writer.write(encoder.encode(`event: content_block_start\ndata: ${JSON.stringify({
                       type: 'content_block_start', index: idx, content_block: syntheticBlock
                     })}\n\n`));
