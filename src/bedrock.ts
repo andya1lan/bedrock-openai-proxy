@@ -210,28 +210,36 @@ export class BedrockService {
     const encoder = new TextEncoder();
 
     (async () => {
-      // message_start
-      const startMsg = { ...anthropicResp, content: [], stop_reason: null, usage: { input_tokens: anthropicResp.usage?.input_tokens || 0, output_tokens: 0 } };
-      await writer.write(encoder.encode(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: startMsg })}\n\n`));
+      try {
+        // message_start
+        const startMsg = { ...anthropicResp, content: [], stop_reason: null, usage: { input_tokens: anthropicResp.usage?.input_tokens || 0, output_tokens: 0 } };
+        await writer.write(encoder.encode(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: startMsg })}\n\n`));
 
-      // content blocks
-      for (let i = 0; i < anthropicResp.content.length; i++) {
-        const block = anthropicResp.content[i];
-        if (block.type === 'text') {
-          await writer.write(encoder.encode(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: i, content_block: { type: 'text', text: '' } })}\n\n`));
-          await writer.write(encoder.encode(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: i, delta: { type: 'text_delta', text: block.text } })}\n\n`));
-          await writer.write(encoder.encode(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: i })}\n\n`));
-        } else if (block.type === 'tool_use') {
-          await writer.write(encoder.encode(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: i, content_block: { type: 'tool_use', id: block.id, name: block.name, input: {} } })}\n\n`));
-          await writer.write(encoder.encode(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: i, delta: { type: 'input_json_delta', partial_json: JSON.stringify(block.input) } })}\n\n`));
-          await writer.write(encoder.encode(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: i })}\n\n`));
+        // content blocks
+        for (let i = 0; i < anthropicResp.content.length; i++) {
+          const block = anthropicResp.content[i];
+          if (block.type === 'text') {
+            await writer.write(encoder.encode(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: i, content_block: { type: 'text', text: '' } })}\n\n`));
+            await writer.write(encoder.encode(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: i, delta: { type: 'text_delta', text: block.text } })}\n\n`));
+            await writer.write(encoder.encode(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: i })}\n\n`));
+          } else if (block.type === 'tool_use') {
+            await writer.write(encoder.encode(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: i, content_block: { type: 'tool_use', id: block.id, name: block.name, input: {} } })}\n\n`));
+            await writer.write(encoder.encode(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: i, delta: { type: 'input_json_delta', partial_json: JSON.stringify(block.input) } })}\n\n`));
+            await writer.write(encoder.encode(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: i })}\n\n`));
+          }
         }
-      }
 
-      // message_delta + message_stop
-      await writer.write(encoder.encode(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: anthropicResp.stop_reason, stop_sequence: null }, usage: { output_tokens: anthropicResp.usage?.output_tokens || 0 } })}\n\n`));
-      await writer.write(encoder.encode(`event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`));
-      await writer.close();
+        // message_delta + message_stop
+        await writer.write(encoder.encode(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: anthropicResp.stop_reason, stop_sequence: null }, usage: { output_tokens: anthropicResp.usage?.output_tokens || 0 } })}\n\n`));
+        await writer.write(encoder.encode(`event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`));
+      } catch (e) {
+        console.error('simulateAnthropicStream error:', e);
+        try {
+          await writer.write(encoder.encode(`event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'api_error', message: (e as Error).message } })}\n\n`));
+        } catch { /* writer may already be broken */ }
+      } finally {
+        await writer.close().catch(() => {});
+      }
     })();
 
     return new Response(readable, {
