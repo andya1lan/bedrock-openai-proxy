@@ -397,14 +397,16 @@ export class Converter {
         }))
       };
       if (req.tool_choice) {
-        if (req.tool_choice.type === 'auto') {
+        if (req.tool_choice.type === 'none') {
+          // "none": remove toolConfig entirely so tools are not available
+          toolConfig = undefined;
+        } else if (req.tool_choice.type === 'auto') {
           toolConfig.toolChoice = { auto: {} };
         } else if (req.tool_choice.type === 'any') {
           toolConfig.toolChoice = { any: {} };
         } else if (req.tool_choice.type === 'tool') {
           toolConfig.toolChoice = { tool: { name: req.tool_choice.name } };
         }
-        // "none": intentionally omit toolChoice — tools are available but model won't be forced to use them
       }
     }
 
