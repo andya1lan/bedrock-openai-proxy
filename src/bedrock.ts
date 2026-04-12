@@ -15,7 +15,8 @@ export class BedrockService {
     this.converter = converter;
   }
 
-  async callForAnthropic(req: BedrockConverseRequest, stream: boolean): Promise<Response> {
+  async callForAnthropic(req: BedrockConverseRequest, stream: boolean, originalModel?: string): Promise<Response> {
+    const responseModel = originalModel || req.modelId;
     const method = stream ? 'converse-stream' : 'converse';
 
     let url: string;
@@ -57,19 +58,26 @@ export class BedrockService {
       if (contentType.includes('application/json')) {
         // Proxy returned JSON for stream request — simulate Anthropic SSE
         const data = await response.json();
-        const anthropicResp = this.converter.bedrockToAnthropicResponse(data, req.modelId);
+        const anthropicResp = this.converter.bedrockToAnthropicResponse(data, responseModel);
         return this.simulateAnthropicStream(anthropicResp);
       }
 
+      if (!response.body) {
+        return new Response(JSON.stringify({
+          type: 'error',
+          error: { type: 'api_error', message: 'Upstream returned empty stream body' }
+        }), { status: 502, headers: { 'Content-Type': 'application/json' } });
+      }
+
       const { readable, writable } = new TransformStream();
-      this.processEventStreamAnthropic(response.body, writable, req.modelId);
+      this.processEventStreamAnthropic(response.body, writable, responseModel);
       return new Response(readable, {
         headers: { 'Content-Type': 'text/event-stream' }
       });
     } else {
       const data = await response.json();
       if (this.config.debugLog) console.log('[BedrockService] callForAnthropic JSON:', JSON.stringify(data, null, 2));
-      const anthropicResp = this.converter.bedrockToAnthropicResponse(data, req.modelId);
+      const anthropicResp = this.converter.bedrockToAnthropicResponse(data, responseModel);
       return new Response(JSON.stringify(anthropicResp), {
         headers: { 'Content-Type': 'application/json' }
       });
@@ -77,7 +85,10 @@ export class BedrockService {
   }
 
   async processEventStreamAnthropic(inputStream: ReadableStream | null, outputStream: WritableStream, modelId: string) {
-    if (!inputStream) return;
+    if (!inputStream) {
+      await outputStream.close();
+      return;
+    }
     if (this.config.debugLog) console.log('[BedrockService] Starting Anthropic EventStream processing');
 
     const reader = inputStream.getReader();
