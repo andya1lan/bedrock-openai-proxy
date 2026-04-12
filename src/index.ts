@@ -181,8 +181,10 @@ export default {
       } catch (e: any) {
         console.error('Worker Error (Anthropic):', e);
         const msg = e.message || String(e);
-        const isValidation = msg.includes('is required') || msg.includes('must be');
-        const status = isValidation ? 400 : (e.status || 500);
+        const isValidation = msg.includes('is required') || msg.includes('must be')
+          || e instanceof SyntaxError
+          || msg.includes('Unsupported image source');
+        const status = isValidation ? 400 : (e.status || e.statusCode || 500);
         return new Response(JSON.stringify({
           type: 'error',
           error: { type: isValidation ? 'invalid_request_error' : 'api_error', message: msg }

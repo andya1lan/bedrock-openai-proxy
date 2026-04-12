@@ -587,6 +587,7 @@ export class Converter {
         'tool_use': 'tool_use',
         'max_tokens': 'max_tokens',
         'stop_sequence': 'stop_sequence',
+        'content_filtered': 'end_turn',
       };
       events.push({
         event: 'message_delta',
