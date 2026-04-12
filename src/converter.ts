@@ -342,6 +342,12 @@ export class Converter {
     if (this.config.debugLog) console.log('[Converter] Incoming Anthropic Request:', JSON.stringify(req, null, 2));
 
     // Validate required fields
+    if (!req.model || (typeof req.model === 'string' && req.model.trim() === '')) {
+      throw new Error('model is required');
+    }
+    if (!Array.isArray(req.messages) || req.messages.length === 0) {
+      throw new Error('messages is required and must be a non-empty array');
+    }
     if (!req.max_tokens || req.max_tokens <= 0) {
       throw new Error('max_tokens is required and must be greater than 0');
     }
@@ -465,7 +471,11 @@ export class Converter {
   anthropicToolResultContent(content?: string | AnthropicContentBlock[]): any[] {
     if (!content) return [{ text: '' }];
     if (typeof content === 'string') return [{ text: content }];
-    return content.filter(b => b.type === 'text').map(b => ({ text: (b as any).text }));
+    const unsupportedTypes = content.filter(b => b.type !== 'text').map(b => b.type);
+    if (unsupportedTypes.length > 0) {
+      throw new Error(`Unsupported block types in tool_result content: ${unsupportedTypes.join(', ')}. Only "text" blocks are supported.`);
+    }
+    return content.map(b => ({ text: (b as any).text }));
   }
 
   bedrockToAnthropicResponse(data: any, model: string): any {

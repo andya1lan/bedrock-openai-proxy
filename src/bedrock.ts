@@ -147,8 +147,10 @@ export class BedrockService {
                   }
                 }
 
-                // If we received a metadata event and have stashed final events, merge usage
+                // If we received a metadata event and have stashed final events, merge usage and flush
                 if (eventType === 'metadata' && stashedFinalEvents.length > 0) {
+                  const hasStop = stashedFinalEvents.some(e => e.event === 'message_stop');
+                  // Merge metadata usage into the original message_delta (not any metadata-generated one)
                   for (const stashed of stashedFinalEvents) {
                     if (stashed.event === 'message_delta' && eventJson.usage) {
                       stashed.data.usage = {
@@ -156,6 +158,13 @@ export class BedrockService {
                         output_tokens: eventJson.usage.outputTokens || stashed.data.usage?.output_tokens || 0,
                       };
                     }
+                  }
+                  // If message_stop is already stashed, drop any metadata-generated message_delta
+                  // that was just added (it would appear after message_stop, violating protocol order)
+                  if (hasStop) {
+                    stashedFinalEvents = stashedFinalEvents.filter(e =>
+                      !(e.event === 'message_delta' && e.data.delta && Object.keys(e.data.delta).length === 0)
+                    );
                   }
                   for (const stashed of stashedFinalEvents) {
                     await writer.write(encoder.encode(`event: ${stashed.event}\ndata: ${JSON.stringify(stashed.data)}\n\n`));
