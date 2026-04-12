@@ -2,11 +2,12 @@
 
 [English](README.md) | [中文](README_CN.md)
 
-A Cloudflare Worker that acts as an OpenAI-compatible proxy for the AWS Bedrock Converse API. It allows you to use AWS Bedrock models (like Claude 4/4.5) with clients that support the OpenAI API standard.
+A Cloudflare Worker that acts as an OpenAI-compatible and Anthropic-compatible proxy for the AWS Bedrock Converse API. It allows you to use AWS Bedrock models (like Claude 4/4.5) with clients that support the OpenAI API or the Anthropic Messages API standard.
 
 ### Features
 
 - **OpenAI Compatibility**: Supports `/v1/chat/completions` endpoint.
+- **Anthropic Messages API Compatibility**: Supports `/v1/messages` endpoint, allowing Anthropic SDK clients to use Bedrock as the backend.
 - **Dual Modes**:
   - **Official AWS Mode**: Signs requests using AWS SigV4 (requires AWS Access Keys).
   - **Proxy Mode**: Forwards requests to a compatible reverse proxy with Bearer Token auth.
@@ -40,6 +41,54 @@ AWS_REGION = "us-east-1"
 # PROXY_ENDPOINT = "https://your-proxy-domain.com"
 # PROXY_API_KEY = "your-bearer-token"
 ```
+
+### Anthropic Messages API
+
+The `/v1/messages` endpoint accepts requests in the [Anthropic Messages API](https://docs.anthropic.com/en/api/messages) format and proxies them to Bedrock Converse API.
+
+**Supported features:**
+
+- System prompts (string and structured block format)
+- Multimodal content (text, images)
+- Tool use / function calling
+- Streaming (`stream: true`) and non-streaming responses
+- `top_k`, `temperature`, `top_p`, `stop_sequences`, `max_tokens`
+- `tool_choice` (`auto`, `any`, `tool`)
+
+**Authentication:** Clients can authenticate via `x-api-key` header or `Authorization: Bearer` header, matching the `API_KEY` secret.
+
+**Example request:**
+
+```bash
+curl -X POST https://your-worker.workers.dev/v1/messages \
+  -H "x-api-key: sk-my-secret-key" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "claude-sonnet-4",
+    "max_tokens": 1024,
+    "messages": [
+      {"role": "user", "content": "Hello, Claude!"}
+    ]
+  }'
+```
+
+**Streaming example:**
+
+```bash
+curl -X POST https://your-worker.workers.dev/v1/messages \
+  -H "x-api-key: sk-my-secret-key" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "claude-sonnet-4",
+    "max_tokens": 1024,
+    "stream": true,
+    "messages": [
+      {"role": "user", "content": "Hello, Claude!"}
+    ]
+  }'
+```
+
+The streaming response uses the same SSE event format as the Anthropic API (`message_start`, `content_block_start`, `content_block_delta`, `content_block_stop`, `message_delta`, `message_stop`).
 
 ### Security
 

@@ -2,11 +2,12 @@
 
 [English](README.md) | [中文](README_CN.md)
 
-这是一个 Cloudflare Worker 项目，作为 AWS Bedrock Converse API 的 OpenAI 兼容代理。通过它，你可以使用支持 OpenAI API 标准的客户端来调用 AWS Bedrock 模型（如 Claude 4/4.5）。
+这是一个 Cloudflare Worker 项目，作为 AWS Bedrock Converse API 的 OpenAI / Anthropic 兼容代理。通过它，你可以使用支持 OpenAI API 或 Anthropic Messages API 标准的客户端来调用 AWS Bedrock 模型（如 Claude 4/4.5）。
 
 ### 功能特性
 
 - **OpenAI 兼容**: 支持 `/v1/chat/completions` 接口。
+- **Anthropic Messages API 兼容**: 支持 `/v1/messages` 接口，允许使用 Anthropic SDK 的客户端通过 Bedrock 调用模型。
 - **双模式支持**:
   - **官方 AWS 模式**: 使用 AWS SigV4 签名请求 (需要 AWS Access Keys)。
   - **反代模式 (Proxy Mode)**: 将请求转发到兼容的反向代理服务器，支持 Bearer Token 认证。此时会自动跳过模型名称映射，直接透传 `model` 参数。
@@ -40,6 +41,54 @@ AWS_REGION = "us-east-1"
 # PROXY_ENDPOINT = "https://your-proxy-domain.com"
 # PROXY_API_KEY = "your-bearer-token"
 ```
+
+### Anthropic Messages API
+
+`/v1/messages` 接口接收 [Anthropic Messages API](https://docs.anthropic.com/en/api/messages) 格式的请求，并将其转发到 Bedrock Converse API。
+
+**支持的功能：**
+
+- System Prompt（字符串和结构化 block 格式）
+- 多模态内容（文本、图片）
+- 工具调用 (Tool Use / Function Calling)
+- 流式 (`stream: true`) 和非流式响应
+- `top_k`、`temperature`、`top_p`、`stop_sequences`、`max_tokens`
+- `tool_choice`（`auto`、`any`、`tool`）
+
+**认证方式：** 客户端可通过 `x-api-key` Header 或 `Authorization: Bearer` Header 进行认证，需匹配 `API_KEY` 密钥。
+
+**请求示例：**
+
+```bash
+curl -X POST https://your-worker.workers.dev/v1/messages \
+  -H "x-api-key: sk-my-secret-key" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "claude-sonnet-4",
+    "max_tokens": 1024,
+    "messages": [
+      {"role": "user", "content": "你好，Claude！"}
+    ]
+  }'
+```
+
+**流式请求示例：**
+
+```bash
+curl -X POST https://your-worker.workers.dev/v1/messages \
+  -H "x-api-key: sk-my-secret-key" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "claude-sonnet-4",
+    "max_tokens": 1024,
+    "stream": true,
+    "messages": [
+      {"role": "user", "content": "你好，Claude！"}
+    ]
+  }'
+```
+
+流式响应使用与 Anthropic API 相同的 SSE 事件格式（`message_start`、`content_block_start`、`content_block_delta`、`content_block_stop`、`message_delta`、`message_stop`）。
 
 ### 安全配置 (Security)
 

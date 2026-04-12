@@ -1,5 +1,17 @@
 import { Config } from './config';
 
+/** Format-specific callbacks for the core stream processor */
+interface SSEFormatHandler {
+  /** Split buffered text into complete blocks + remaining. */
+  splitBlocks(buffer: string): { blocks: string[]; remaining: string };
+  /** Process a single SSE block: extract text, apply typewriter, or passthrough. */
+  processBlock(block: string, writer: WritableStreamDefaultWriter, encoder: TextEncoder, delay: number, isStreamEnding: boolean): Promise<void>;
+  /** Called when the stream ends, after flushing the buffer. */
+  onStreamEnd?(writer: WritableStreamDefaultWriter, encoder: TextEncoder): Promise<void>;
+  /** Error event format */
+  formatError(message: string): string;
+}
+
 export class StreamOptimizer {
   config: Config;
 
@@ -8,7 +20,7 @@ export class StreamOptimizer {
   }
 
   // Helper to get numeric config with defaults
-  get minDelay() { return 5; } // Configurable via enc later if needed
+  get minDelay() { return 5; }
   get maxDelay() { return 40; }
   get adaptiveDelayFactor() { return 0.5; }
   get chunkBufferSize() { return 5; }
@@ -17,11 +29,19 @@ export class StreamOptimizer {
   get finalLowDelay() { return 2; }
 
   transform(response: Response): Response {
+    return this.wrapResponse(response, this.openaiHandler());
+  }
+
+  transformAnthropic(response: Response): Response {
+    return this.wrapResponse(response, this.anthropicHandler());
+  }
+
+  // ==================== Core (shared) ====================
+
+  private wrapResponse(response: Response, handler: SSEFormatHandler): Response {
     if (!response.body) return response;
-
     const { readable, writable } = new TransformStream();
-    this.streamProcessor(response.body, writable);
-
+    this.coreStreamProcessor(response.body, writable, handler);
     return new Response(readable, {
       headers: response.headers,
       status: response.status,
@@ -29,7 +49,7 @@ export class StreamOptimizer {
     });
   }
 
-  async streamProcessor(inputStream: ReadableStream, outputStream: WritableStream) {
+  private async coreStreamProcessor(inputStream: ReadableStream, outputStream: WritableStream, handler: SSEFormatHandler) {
     const reader = inputStream.getReader();
     const writer = outputStream.getWriter();
     const decoder = new TextDecoder();
@@ -39,7 +59,6 @@ export class StreamOptimizer {
     let lastChunkTime = Date.now();
     let recentChunkSizes: number[] = [];
     let currentDelay = this.minDelay;
-    
     let isStreamEnding = false;
     let maxSingleChunkSize = 0;
     let fastOutputMode = false;
@@ -49,10 +68,18 @@ export class StreamOptimizer {
         const { done, value } = await reader.read();
         if (done) {
           isStreamEnding = true;
+          // Flush remaining buffer
           if (buffer.length > 0) {
-            await this.processSSELine(buffer, writer, encoder, this.minDelay, true);
+            const { blocks } = handler.splitBlocks(buffer + '\n\n'); // force-terminate
+            for (const block of blocks) {
+              if (block.trim()) {
+                await handler.processBlock(block, writer, encoder, this.minDelay, true);
+              }
+            }
           }
-          await writer.write(encoder.encode("data: [DONE]\n\n"));
+          if (handler.onStreamEnd) {
+            await handler.onStreamEnd(writer, encoder);
+          }
           break;
         }
 
@@ -61,38 +88,37 @@ export class StreamOptimizer {
         lastChunkTime = currentTime;
 
         if (value && value.length) {
-           recentChunkSizes.push(value.length);
-           if (recentChunkSizes.length > this.chunkBufferSize) recentChunkSizes.shift();
-           maxSingleChunkSize = Math.max(maxSingleChunkSize, value.length);
+          recentChunkSizes.push(value.length);
+          if (recentChunkSizes.length > this.chunkBufferSize) recentChunkSizes.shift();
+          maxSingleChunkSize = Math.max(maxSingleChunkSize, value.length);
 
-           if (!fastOutputMode && maxSingleChunkSize > this.minContentLengthForFastOutput) {
-               fastOutputMode = true;
-           }
+          if (!fastOutputMode && maxSingleChunkSize > this.minContentLengthForFastOutput) {
+            fastOutputMode = true;
+          }
 
-           const avgChunkSize = recentChunkSizes.reduce((a, b) => a + b, 0) / recentChunkSizes.length;
-           
-           if (fastOutputMode) {
-               currentDelay = Math.max(this.minDelay, this.fastOutputDelay);
-           } else {
-               currentDelay = this.adaptDelay(avgChunkSize, timeSinceLastChunk, isStreamEnding);
-           }
+          const avgChunkSize = recentChunkSizes.reduce((a, b) => a + b, 0) / recentChunkSizes.length;
 
-           buffer += decoder.decode(value, { stream: true });
-           const lines = buffer.split('\n');
-           buffer = lines.pop() || '';
+          if (fastOutputMode) {
+            currentDelay = Math.max(this.minDelay, this.fastOutputDelay);
+          } else {
+            currentDelay = this.adaptDelay(avgChunkSize, timeSinceLastChunk, isStreamEnding);
+          }
 
-            // Check for potential end stream signals in lines if needed (omitted for brevity, relying on standard handling)
+          buffer += decoder.decode(value, { stream: true });
+          const { blocks, remaining } = handler.splitBlocks(buffer);
+          buffer = remaining;
 
-           for (const line of lines) {
-               await this.processSSELine(line, writer, encoder, currentDelay, isStreamEnding);
-           }
+          for (const block of blocks) {
+            if (block.trim()) {
+              await handler.processBlock(block, writer, encoder, currentDelay, isStreamEnding);
+            }
+          }
         }
       }
     } catch (e) {
       console.error('Stream processing error', e);
       try {
-          const errorMsg = JSON.stringify({ error: { message: 'Stream error', type: 'stream_error', code: 500 } });
-          await writer.write(encoder.encode(`data: ${errorMsg}\n\n`));
+        await writer.write(encoder.encode(handler.formatError('Stream error')));
       } catch (err) {}
     } finally {
       try { await writer.close(); } catch(e) {}
@@ -101,74 +127,121 @@ export class StreamOptimizer {
   }
 
   adaptDelay(chunkSize: number, timeSinceLastChunk: number, isStreamEnding: boolean): number {
-      if (chunkSize <= 0) return this.minDelay;
-      if (isStreamEnding) return Math.max(this.minDelay, this.finalLowDelay);
+    if (chunkSize <= 0) return this.minDelay;
+    if (isStreamEnding) return Math.max(this.minDelay, this.finalLowDelay);
 
-      const sizeInverseFactor = 1 + Math.log(1 + Math.min(chunkSize, 200)) / Math.log(20);
-      const normalizedSizeFactor = 1 / Math.max(0.5, Math.min(2.0, sizeInverseFactor));
-      
-      const normalizedTime = Math.min(2000, Math.max(50, timeSinceLastChunk));
-      const timeFactor = Math.sqrt(normalizedTime / 300);
+    const sizeInverseFactor = 1 + Math.log(1 + Math.min(chunkSize, 200)) / Math.log(20);
+    const normalizedSizeFactor = 1 / Math.max(0.5, Math.min(2.0, sizeInverseFactor));
 
-      const adaptiveDelay = this.minDelay + (this.maxDelay - this.minDelay) * normalizedSizeFactor * timeFactor * this.adaptiveDelayFactor;
-      const baseDelay = Math.min(this.maxDelay, Math.max(this.minDelay, adaptiveDelay));
-      const randomFactor = 0.9 + (Math.random() * 0.2);
-      
-      return baseDelay * randomFactor;
+    const normalizedTime = Math.min(2000, Math.max(50, timeSinceLastChunk));
+    const timeFactor = Math.sqrt(normalizedTime / 300);
+
+    const adaptiveDelay = this.minDelay + (this.maxDelay - this.minDelay) * normalizedSizeFactor * timeFactor * this.adaptiveDelayFactor;
+    const baseDelay = Math.min(this.maxDelay, Math.max(this.minDelay, adaptiveDelay));
+    const randomFactor = 0.9 + (Math.random() * 0.2);
+
+    return baseDelay * randomFactor;
   }
 
-  async processSSELine(line: string, writer: WritableStreamDefaultWriter, encoder: TextEncoder, delay: number, isStreamEnding: boolean) {
-      if (!line.trim()) {
+  private async sendCharByChar(
+    text: string,
+    buildChunk: (char: string) => string,
+    writer: WritableStreamDefaultWriter,
+    encoder: TextEncoder,
+    delay: number,
+    isStreamEnding: boolean
+  ) {
+    for (let i = 0; i < text.length; i++) {
+      await writer.write(encoder.encode(buildChunk(text[i])));
+      if (i < text.length - 1 && delay > 0) {
+        const actualDelay = isStreamEnding ? Math.max(this.minDelay, this.finalLowDelay) : delay;
+        await new Promise(resolve => setTimeout(resolve, actualDelay));
+      }
+    }
+  }
+
+  // ==================== OpenAI format handler ====================
+
+  private openaiHandler(): SSEFormatHandler {
+    return {
+      splitBlocks: (buffer: string) => {
+        const lines = buffer.split('\n');
+        const remaining = lines.pop() || '';
+        return { blocks: lines, remaining };
+      },
+
+      processBlock: async (line, writer, encoder, delay, isStreamEnding) => {
+        if (!line.trim()) {
           await writer.write(encoder.encode('\n'));
           return;
-      }
-      if (line.startsWith('data: ')) {
-          const data = line.slice(6);
-          if (data === '[DONE]') {
-              // Don't write DONE here, let the main loop handle it at the very end
-              return;
-          }
-          try {
-              const jsonData = JSON.parse(data);
-              if (jsonData.choices && jsonData.choices.length > 0) {
-                  const choice = jsonData.choices[0];
-                  let content = '';
-                  if (choice.delta && choice.delta.content) {
-                      content = choice.delta.content;
-                  }
-                  
-                  if (content) {
-                      await this.sendContentCharByChar(content, jsonData, writer, encoder, delay, isStreamEnding);
-                  } else {
-                      await writer.write(encoder.encode(`data: ${data}\n\n`));
-                  }
-              } else {
-                  await writer.write(encoder.encode(`data: ${data}\n\n`));
-              }
-          } catch (e) {
-               await writer.write(encoder.encode(`data: ${data}\n\n`));
-          }
-      } else {
+        }
+        if (!line.startsWith('data: ')) {
           await writer.write(encoder.encode(`${line}\n`));
-      }
+          return;
+        }
+        const data = line.slice(6);
+        if (data === '[DONE]') return; // Handled by onStreamEnd
+
+        try {
+          const jsonData = JSON.parse(data);
+          const content = jsonData.choices?.[0]?.delta?.content;
+          if (content) {
+            await this.sendCharByChar(
+              content,
+              (char) => `data: ${JSON.stringify({ ...jsonData, choices: [{ ...jsonData.choices[0], delta: { content: char } }] })}\n\n`,
+              writer, encoder, delay, isStreamEnding
+            );
+            return;
+          }
+        } catch (e) { /* pass through */ }
+        await writer.write(encoder.encode(`data: ${data}\n\n`));
+      },
+
+      onStreamEnd: async (writer, encoder) => {
+        await writer.write(encoder.encode("data: [DONE]\n\n"));
+      },
+
+      formatError: (msg) => `data: ${JSON.stringify({ error: { message: msg, type: 'stream_error', code: 500 } })}\n\n`,
+    };
   }
 
-  async sendContentCharByChar(content: string, originalJson: any, writer: WritableStreamDefaultWriter, encoder: TextEncoder, delay: number, isStreamEnding: boolean) {
-      for (let i = 0; i < content.length; i++) {
-          const char = content[i];
-          const charResponse = {
-              ...originalJson,
-              choices: [{
-                  ...originalJson.choices[0],
-                  delta: { content: char }
-              }]
-          };
-          await writer.write(encoder.encode(`data: ${JSON.stringify(charResponse)}\n\n`));
-          
-          if (i < content.length - 1 && delay > 0) {
-              const actualDelay = isStreamEnding ? Math.max(this.minDelay, this.finalLowDelay) : delay;
-              await new Promise(resolve => setTimeout(resolve, actualDelay));
-          }
-      }
+  // ==================== Anthropic format handler ====================
+
+  private anthropicHandler(): SSEFormatHandler {
+    return {
+      splitBlocks: (buffer: string) => {
+        const parts = buffer.split('\n\n');
+        const remaining = parts.pop() || '';
+        return { blocks: parts, remaining };
+      },
+
+      processBlock: async (block, writer, encoder, delay, isStreamEnding) => {
+        let eventType = '';
+        let dataStr = '';
+        for (const line of block.split('\n')) {
+          if (line.startsWith('event: ')) eventType = line.slice(7).trim();
+          else if (line.startsWith('data: ')) dataStr = line.slice(6);
+        }
+
+        // Apply typewriter to text_delta only
+        if (eventType === 'content_block_delta' && dataStr) {
+          try {
+            const jsonData = JSON.parse(dataStr);
+            if (jsonData.delta?.type === 'text_delta' && jsonData.delta?.text) {
+              await this.sendCharByChar(
+                jsonData.delta.text,
+                (char) => `event: ${eventType}\ndata: ${JSON.stringify({ ...jsonData, delta: { type: 'text_delta', text: char } })}\n\n`,
+                writer, encoder, delay, isStreamEnding
+              );
+              return;
+            }
+          } catch (e) { /* pass through */ }
+        }
+
+        await writer.write(encoder.encode(`event: ${eventType}\ndata: ${dataStr}\n\n`));
+      },
+
+      formatError: (msg) => `event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'stream_error', message: msg } })}\n\n`,
+    };
   }
 }
