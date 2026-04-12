@@ -1,4 +1,4 @@
-import { OpenAIRequest, BedrockConverseRequest, OpenAIMessage } from './types';
+import { OpenAIRequest, BedrockConverseRequest, OpenAIMessage, AnthropicRequest, AnthropicMessage, AnthropicContentBlock } from './types';
 import { Config } from './config';
 
 export class Converter {
@@ -336,6 +336,287 @@ export class Converter {
         usage
     };
   }
+  // ==================== Anthropic Messages API ↔ Bedrock Converse ====================
+
+  anthropicToBedrockRequest(req: AnthropicRequest): BedrockConverseRequest {
+    if (this.config.debugLog) console.log('[Converter] Incoming Anthropic Request:', JSON.stringify(req, null, 2));
+    const modelId = this.config.mapModel(req.model);
+
+    // System
+    let system: any[] | undefined;
+    if (req.system) {
+      if (typeof req.system === 'string') {
+        system = [{ text: req.system }];
+      } else {
+        system = req.system.map(s => ({ text: s.text }));
+      }
+    }
+
+    // Messages
+    const messages: any[] = [];
+    for (const msg of req.messages) {
+      const role = msg.role;
+      const contentBlocks = this.anthropicContentToBedrockBlocks(msg.content);
+      // Bedrock requires alternating roles; merge consecutive same-role messages
+      if (messages.length > 0 && messages[messages.length - 1].role === role) {
+        messages[messages.length - 1].content.push(...contentBlocks);
+      } else {
+        messages.push({ role, content: contentBlocks });
+      }
+    }
+
+    // Inference Config
+    const inferenceConfig: any = {};
+    if (req.max_tokens) inferenceConfig.maxTokens = req.max_tokens;
+    if (req.temperature !== undefined) inferenceConfig.temperature = req.temperature;
+    if (req.top_p !== undefined) inferenceConfig.topP = req.top_p;
+    if (req.stop_sequences) inferenceConfig.stopSequences = req.stop_sequences;
+
+    // Tool Config
+    let toolConfig: any = undefined;
+    if (req.tools && req.tools.length > 0) {
+      toolConfig = {
+        tools: req.tools.map(t => ({
+          toolSpec: {
+            name: t.name,
+            description: t.description,
+            inputSchema: { json: t.input_schema }
+          }
+        }))
+      };
+      if (req.tool_choice) {
+        if (req.tool_choice.type === 'auto') {
+          toolConfig.toolChoice = { auto: {} };
+        } else if (req.tool_choice.type === 'any') {
+          toolConfig.toolChoice = { any: {} };
+        } else if (req.tool_choice.type === 'tool') {
+          toolConfig.toolChoice = { tool: { name: req.tool_choice.name } };
+        }
+      }
+    }
+
+    // Additional fields (top_k)
+    let additionalModelRequestFields: any = undefined;
+    if (req.top_k !== undefined) {
+      additionalModelRequestFields = { top_k: req.top_k };
+    }
+
+    return {
+      modelId,
+      messages,
+      system,
+      inferenceConfig: Object.keys(inferenceConfig).length > 0 ? inferenceConfig : undefined,
+      toolConfig,
+      additionalModelRequestFields,
+    };
+  }
+
+  anthropicContentToBedrockBlocks(content: string | AnthropicContentBlock[]): any[] {
+    if (typeof content === 'string') {
+      return content ? [{ text: content }] : [];
+    }
+    const blocks: any[] = [];
+    for (const part of content) {
+      switch (part.type) {
+        case 'text':
+          blocks.push({ text: part.text });
+          break;
+        case 'image':
+          blocks.push({
+            image: {
+              format: part.source.media_type.split('/')[1] || 'jpeg',
+              source: { bytes: part.source.data }
+            }
+          });
+          break;
+        case 'tool_use':
+          blocks.push({
+            toolUse: {
+              toolUseId: part.id,
+              name: part.name,
+              input: part.input
+            }
+          });
+          break;
+        case 'tool_result':
+          blocks.push({
+            toolResult: {
+              toolUseId: part.tool_use_id,
+              content: this.anthropicToolResultContent(part.content),
+              status: part.is_error ? 'error' : 'success'
+            }
+          });
+          break;
+      }
+    }
+    return blocks;
+  }
+
+  anthropicToolResultContent(content?: string | AnthropicContentBlock[]): any[] {
+    if (!content) return [{ text: '' }];
+    if (typeof content === 'string') return [{ text: content }];
+    return content.filter(b => b.type === 'text').map(b => ({ text: (b as any).text }));
+  }
+
+  bedrockToAnthropicResponse(data: any, model: string): any {
+    if (this.config.debugLog) console.log('[Converter] Bedrock→Anthropic Response:', JSON.stringify(data, null, 2));
+    const id = `msg_${Date.now()}`;
+
+    const content: any[] = [];
+    if (data.output?.message?.content) {
+      for (const block of data.output.message.content) {
+        if (block.text) {
+          content.push({ type: 'text', text: block.text });
+        } else if (block.toolUse) {
+          content.push({
+            type: 'tool_use',
+            id: block.toolUse.toolUseId,
+            name: block.toolUse.name,
+            input: block.toolUse.input
+          });
+        }
+      }
+    }
+
+    const stopReasonMap: Record<string, string> = {
+      'end_turn': 'end_turn',
+      'tool_use': 'tool_use',
+      'max_tokens': 'max_tokens',
+      'stop_sequence': 'stop_sequence',
+      'content_filtered': 'end_turn',
+    };
+
+    return {
+      id,
+      type: 'message',
+      role: 'assistant',
+      content,
+      model,
+      stop_reason: stopReasonMap[data.stopReason] || data.stopReason || 'end_turn',
+      stop_sequence: null,
+      usage: {
+        input_tokens: data.usage?.inputTokens || 0,
+        output_tokens: data.usage?.outputTokens || 0,
+      }
+    };
+  }
+
+  /**
+   * Convert a Bedrock EventStream event to Anthropic SSE events.
+   * Returns an array of {event, data} objects to write as SSE lines.
+   */
+  bedrockToAnthropicStreamEvents(event: any, model: string, msgId: string): { event: string; data: any }[] {
+    const events: { event: string; data: any }[] = [];
+
+    if (event.messageStart) {
+      events.push({
+        event: 'message_start',
+        data: {
+          type: 'message_start',
+          message: {
+            id: msgId,
+            type: 'message',
+            role: event.messageStart.role || 'assistant',
+            content: [],
+            model,
+            stop_reason: null,
+            stop_sequence: null,
+            usage: { input_tokens: 0, output_tokens: 0 }
+          }
+        }
+      });
+      return events;
+    }
+
+    if (event.contentBlockStart) {
+      const idx = event.contentBlockStart.contentBlockIndex ?? 0;
+      const start = event.contentBlockStart.start;
+      let contentBlock: any;
+      if (start?.toolUse) {
+        contentBlock = { type: 'tool_use', id: start.toolUse.toolUseId, name: start.toolUse.name, input: {} };
+      } else {
+        contentBlock = { type: 'text', text: '' };
+      }
+      events.push({
+        event: 'content_block_start',
+        data: { type: 'content_block_start', index: idx, content_block: contentBlock }
+      });
+      return events;
+    }
+
+    if (event.contentBlockDelta) {
+      const idx = event.contentBlockDelta.contentBlockIndex ?? 0;
+      const delta = event.contentBlockDelta.delta;
+      let anthropicDelta: any;
+      if (delta?.text) {
+        anthropicDelta = { type: 'text_delta', text: delta.text };
+      } else if (delta?.toolUse) {
+        anthropicDelta = { type: 'input_json_delta', partial_json: delta.toolUse.input };
+      } else {
+        return events;
+      }
+      events.push({
+        event: 'content_block_delta',
+        data: { type: 'content_block_delta', index: idx, delta: anthropicDelta }
+      });
+      return events;
+    }
+
+    if (event.contentBlockStop) {
+      const idx = event.contentBlockStop.contentBlockIndex ?? 0;
+      events.push({
+        event: 'content_block_stop',
+        data: { type: 'content_block_stop', index: idx }
+      });
+      return events;
+    }
+
+    if (event.messageStop) {
+      const stopReasonMap: Record<string, string> = {
+        'end_turn': 'end_turn',
+        'tool_use': 'tool_use',
+        'max_tokens': 'max_tokens',
+        'stop_sequence': 'stop_sequence',
+      };
+      events.push({
+        event: 'message_delta',
+        data: {
+          type: 'message_delta',
+          delta: {
+            stop_reason: stopReasonMap[event.messageStop.stopReason] || event.messageStop.stopReason || 'end_turn',
+            stop_sequence: null
+          },
+          usage: { output_tokens: 0 }
+        }
+      });
+      events.push({
+        event: 'message_stop',
+        data: { type: 'message_stop' }
+      });
+      return events;
+    }
+
+    if (event.metadata) {
+      // Emit usage info as a message_delta update if available
+      if (event.metadata.usage) {
+        events.push({
+          event: 'message_delta',
+          data: {
+            type: 'message_delta',
+            delta: {},
+            usage: {
+              input_tokens: event.metadata.usage.inputTokens || 0,
+              output_tokens: event.metadata.usage.outputTokens || 0,
+            }
+          }
+        });
+      }
+      return events;
+    }
+
+    return events;
+  }
+
   bedrockToOpenaiModelList(bedrockData: any): any {
     const models = [];
     if (bedrockData.modelSummaries) {

@@ -15,6 +15,181 @@ export class BedrockService {
     this.converter = converter;
   }
 
+  async callForAnthropic(req: BedrockConverseRequest, stream: boolean): Promise<Response> {
+    const method = stream ? 'converse-stream' : 'converse';
+
+    let url: string;
+    const encodedModelId = encodeURIComponent(req.modelId);
+    if (this.config.proxyEndpoint) {
+      const baseUrl = this.config.proxyEndpoint.replace(/\/$/, "");
+      url = `${baseUrl}/model/${encodedModelId}/${method}`;
+    } else {
+      url = `https://bedrock-runtime.${this.config.awsRegion}.amazonaws.com/model/${encodedModelId}/${method}`;
+    }
+
+    const body = JSON.stringify(req);
+    const headers = new Headers({
+      'Content-Type': 'application/json',
+      'Accept': 'application/json',
+    });
+
+    if (this.config.debugLog) {
+      console.log(`[BedrockService] callForAnthropic URL: ${url}`);
+    }
+
+    const signedOptions = await this.auth.signRequest(url, {
+      method: 'POST',
+      headers,
+      body,
+    });
+
+    const response = await shadowFetch(url, signedOptions);
+
+    if (!response.ok) {
+      const errText = await response.text();
+      throw new Error(`Bedrock API Error ${response.status}: ${errText}`);
+    }
+
+    if (stream) {
+      const contentType = response.headers.get('content-type') || '';
+      if (contentType.includes('application/json')) {
+        // Proxy returned JSON for stream request — simulate Anthropic SSE
+        const data = await response.json();
+        const anthropicResp = this.converter.bedrockToAnthropicResponse(data, req.modelId);
+        return this.simulateAnthropicStream(anthropicResp);
+      }
+
+      const { readable, writable } = new TransformStream();
+      this.processEventStreamAnthropic(response.body, writable, req.modelId);
+      return new Response(readable, {
+        headers: { 'Content-Type': 'text/event-stream' }
+      });
+    } else {
+      const data = await response.json();
+      if (this.config.debugLog) console.log('[BedrockService] callForAnthropic JSON:', JSON.stringify(data, null, 2));
+      const anthropicResp = this.converter.bedrockToAnthropicResponse(data, req.modelId);
+      return new Response(JSON.stringify(anthropicResp), {
+        headers: { 'Content-Type': 'application/json' }
+      });
+    }
+  }
+
+  async processEventStreamAnthropic(inputStream: ReadableStream | null, outputStream: WritableStream, modelId: string) {
+    if (!inputStream) return;
+    if (this.config.debugLog) console.log('[BedrockService] Starting Anthropic EventStream processing');
+
+    const reader = inputStream.getReader();
+    const writer = outputStream.getWriter();
+    const encoder = new TextEncoder();
+
+    let buffer: any = new Uint8Array(0);
+    const msgId = `msg_${Date.now()}`;
+    const startedBlocks = new Set<number>(); // Track which content block indices have been started
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          buffer = this.concat(buffer, value as any);
+
+          while (buffer.length >= 12) {
+            const totalLen = new DataView(buffer.buffer, buffer.byteOffset, 4).getUint32(0, false);
+            if (buffer.length < totalLen) break;
+
+            const messageData = buffer.slice(0, totalLen);
+            buffer = buffer.slice(totalLen);
+
+            const headerLen = new DataView(messageData.buffer, messageData.byteOffset + 4, 4).getUint32(0, false);
+            const headersBlock = messageData.slice(12, 12 + headerLen);
+            const payloadBlock = messageData.slice(12 + headerLen, totalLen - 4);
+
+            const headers = this.parseEventStreamHeaders(headersBlock);
+
+            if (headers[':message-type'] === 'event') {
+              if (headers[':content-type'] === 'application/json') {
+                const jsonText = new TextDecoder().decode(payloadBlock);
+                const eventJson = JSON.parse(jsonText);
+                const eventType = headers[':event-type'];
+                const wrappedEvent: any = {};
+                if (eventType) wrappedEvent[eventType] = eventJson;
+
+                // Track started content blocks
+                if (eventType === 'contentBlockStart') {
+                  startedBlocks.add(eventJson.contentBlockIndex ?? 0);
+                }
+
+                // Auto-synthesize content_block_start if Bedrock skipped it
+                if (eventType === 'contentBlockDelta') {
+                  const idx = eventJson.contentBlockIndex ?? 0;
+                  if (!startedBlocks.has(idx)) {
+                    startedBlocks.add(idx);
+                    const isToolUse = !!eventJson.delta?.toolUse;
+                    const syntheticBlock = isToolUse
+                      ? { type: 'tool_use', id: `tooluse_${Date.now()}`, name: '', input: {} }
+                      : { type: 'text', text: '' };
+                    await writer.write(encoder.encode(`event: content_block_start\ndata: ${JSON.stringify({
+                      type: 'content_block_start', index: idx, content_block: syntheticBlock
+                    })}\n\n`));
+                  }
+                }
+
+                const sseEvents = this.converter.bedrockToAnthropicStreamEvents(wrappedEvent, modelId, msgId);
+                for (const sse of sseEvents) {
+                  await writer.write(encoder.encode(`event: ${sse.event}\ndata: ${JSON.stringify(sse.data)}\n\n`));
+                }
+              }
+            } else if (headers[':message-type'] === 'exception') {
+              const jsonText = new TextDecoder().decode(payloadBlock);
+              console.error('Bedrock Stream Exception:', jsonText);
+              throw new Error(`Bedrock Stream Exception: ${jsonText}`);
+            }
+          }
+        }
+      }
+    } catch (e) {
+      console.error("Anthropic EventStream processing error", e);
+      await writer.write(encoder.encode(`event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'api_error', message: (e as Error).message } })}\n\n`));
+    } finally {
+      await writer.close();
+    }
+  }
+
+  simulateAnthropicStream(anthropicResp: any): Response {
+    const { readable, writable } = new TransformStream();
+    const writer = writable.getWriter();
+    const encoder = new TextEncoder();
+
+    (async () => {
+      // message_start
+      const startMsg = { ...anthropicResp, content: [], stop_reason: null, usage: { input_tokens: anthropicResp.usage?.input_tokens || 0, output_tokens: 0 } };
+      await writer.write(encoder.encode(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: startMsg })}\n\n`));
+
+      // content blocks
+      for (let i = 0; i < anthropicResp.content.length; i++) {
+        const block = anthropicResp.content[i];
+        if (block.type === 'text') {
+          await writer.write(encoder.encode(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: i, content_block: { type: 'text', text: '' } })}\n\n`));
+          await writer.write(encoder.encode(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: i, delta: { type: 'text_delta', text: block.text } })}\n\n`));
+          await writer.write(encoder.encode(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: i })}\n\n`));
+        } else if (block.type === 'tool_use') {
+          await writer.write(encoder.encode(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: i, content_block: { type: 'tool_use', id: block.id, name: block.name, input: {} } })}\n\n`));
+          await writer.write(encoder.encode(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: i, delta: { type: 'input_json_delta', partial_json: JSON.stringify(block.input) } })}\n\n`));
+          await writer.write(encoder.encode(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: i })}\n\n`));
+        }
+      }
+
+      // message_delta + message_stop
+      await writer.write(encoder.encode(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: anthropicResp.stop_reason, stop_sequence: null }, usage: { output_tokens: anthropicResp.usage?.output_tokens || 0 } })}\n\n`));
+      await writer.write(encoder.encode(`event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`));
+      await writer.close();
+    })();
+
+    return new Response(readable, {
+      headers: { 'Content-Type': 'text/event-stream' }
+    });
+  }
+
   async call(req: BedrockConverseRequest, stream: boolean): Promise<Response> {
     // Mod: For Proxy, user requested to use 'converse' even if streaming to see if it triggers stream or fallback
     // Original: const method = stream ? 'converse-stream' : 'converse';

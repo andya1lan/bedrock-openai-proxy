@@ -1,4 +1,4 @@
-import { Env, OpenAIRequest } from './types';
+import { Env, OpenAIRequest, AnthropicRequest } from './types';
 import { Config } from './config';
 import { Auth } from './auth';
 import { Converter } from './converter';
@@ -129,6 +129,65 @@ export default {
                 }
             });
         }
+    }
+
+    // Anthropic Messages API endpoint
+    if (url.pathname === '/v1/messages' && request.method === 'POST') {
+      // Security Check
+      if (env.API_KEY) {
+        const apiKey = request.headers.get('x-api-key') || request.headers.get('Authorization')?.replace('Bearer ', '');
+        if (!apiKey || apiKey !== env.API_KEY) {
+          return new Response(JSON.stringify({ type: 'error', error: { type: 'authentication_error', message: 'Invalid API Key' } }), {
+            status: 401,
+            headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' }
+          });
+        }
+      }
+
+      try {
+        const config = new Config(env);
+        const auth = new Auth(config);
+        const converter = new Converter(config);
+        const bedrock = new BedrockService(config, auth, converter);
+        const optimizer = new StreamOptimizer(config);
+
+        const body: AnthropicRequest = await request.json();
+        const clientStream = body.stream === true;
+        const upstreamStream = clientStream && config.enableStreaming;
+
+        // Convert Anthropic request → Bedrock Converse
+        const bedrockReq = converter.anthropicToBedrockRequest(body);
+
+        // Call Bedrock with Anthropic-format output
+        let response = await bedrock.callForAnthropic(bedrockReq, upstreamStream);
+
+        if (clientStream) {
+          if (!upstreamStream) {
+            // Client wants stream but upstream isn't streaming — simulate
+            const json = await response.json();
+            const anthropicResp = converter.bedrockToAnthropicResponse(json, bedrockReq.modelId);
+            response = bedrock.simulateAnthropicStream(anthropicResp);
+          }
+          // Apply stream optimizer (typewriter effect)
+          response = optimizer.transformAnthropic(response);
+          response.headers.set('Access-Control-Allow-Origin', '*');
+          response.headers.set('Content-Type', 'text/event-stream');
+          return response;
+        }
+
+        response.headers.set('Access-Control-Allow-Origin', '*');
+        return response;
+
+      } catch (e) {
+        console.error('Worker Error (Anthropic):', e);
+        return new Response(JSON.stringify({
+          type: 'error',
+          error: { type: 'api_error', message: (e as Error).message }
+        }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' }
+        });
+      }
     }
 
     return new Response('Not Found', { status: 404 });
