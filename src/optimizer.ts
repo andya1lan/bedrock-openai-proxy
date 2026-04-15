@@ -5,7 +5,7 @@ interface SSEFormatHandler {
   /** Split buffered text into complete blocks + remaining. */
   splitBlocks(buffer: string): { blocks: string[]; remaining: string };
   /** Process a single SSE block: extract text, apply typewriter, or passthrough. */
-  processBlock(block: string, writer: WritableStreamDefaultWriter, encoder: TextEncoder, delay: number, isStreamEnding: boolean): Promise<void>;
+  processBlock(block: string, writer: WritableStreamDefaultWriter, encoder: TextEncoder, delay: number, isStreamEnding: boolean, passthrough: boolean): Promise<number>;
   /** Called when the stream ends, after flushing the buffer. */
   onStreamEnd?(writer: WritableStreamDefaultWriter, encoder: TextEncoder): Promise<void>;
   /** Error event format */
@@ -27,6 +27,7 @@ export class StreamOptimizer {
   get minContentLengthForFastOutput() { return 1000; }
   get fastOutputDelay() { return 2; }
   get finalLowDelay() { return 2; }
+  get typewriterThreshold() { return 800; }
 
   transform(response: Response): Response {
     return this.wrapResponse(response, this.openaiHandler());
@@ -62,6 +63,7 @@ export class StreamOptimizer {
     let isStreamEnding = false;
     let maxSingleChunkSize = 0;
     let fastOutputMode = false;
+    let totalContentOutput = 0;
 
     try {
       while (true) {
@@ -73,7 +75,8 @@ export class StreamOptimizer {
             const { blocks } = handler.splitBlocks(buffer + '\n\n'); // force-terminate
             for (const block of blocks) {
               if (block.trim()) {
-                await handler.processBlock(block, writer, encoder, this.minDelay, true);
+                const contentLen = await handler.processBlock(block, writer, encoder, this.minDelay, true, totalContentOutput >= this.typewriterThreshold);
+                totalContentOutput += contentLen;
               }
             }
           }
@@ -110,7 +113,8 @@ export class StreamOptimizer {
 
           for (const block of blocks) {
             if (block.trim()) {
-              await handler.processBlock(block, writer, encoder, currentDelay, isStreamEnding);
+              const contentLen = await handler.processBlock(block, writer, encoder, currentDelay, isStreamEnding, totalContentOutput >= this.typewriterThreshold);
+              totalContentOutput += contentLen;
             }
           }
         }
@@ -170,31 +174,36 @@ export class StreamOptimizer {
         return { blocks: lines, remaining };
       },
 
-      processBlock: async (line, writer, encoder, delay, isStreamEnding) => {
+      processBlock: async (line, writer, encoder, delay, isStreamEnding, passthrough): Promise<number> => {
         if (!line.trim()) {
           await writer.write(encoder.encode('\n'));
-          return;
+          return 0;
         }
         if (!line.startsWith('data: ')) {
           await writer.write(encoder.encode(`${line}\n`));
-          return;
+          return 0;
         }
         const data = line.slice(6);
-        if (data === '[DONE]') return; // Handled by onStreamEnd
+        if (data === '[DONE]') return 0; // Handled by onStreamEnd
 
         try {
           const jsonData = JSON.parse(data);
           const content = jsonData.choices?.[0]?.delta?.content;
           if (content) {
-            await this.sendCharByChar(
-              content,
-              (char) => `data: ${JSON.stringify({ ...jsonData, choices: [{ ...jsonData.choices[0], delta: { content: char } }] })}\n\n`,
-              writer, encoder, delay, isStreamEnding
-            );
-            return;
+            if (!passthrough) {
+              await this.sendCharByChar(
+                content,
+                (char) => `data: ${JSON.stringify({ ...jsonData, choices: [{ ...jsonData.choices[0], delta: { content: char } }] })}\n\n`,
+                writer, encoder, delay, isStreamEnding
+              );
+            } else {
+              await writer.write(encoder.encode(`data: ${JSON.stringify(jsonData)}\n\n`));
+            }
+            return content.length;
           }
         } catch (e) { /* pass through */ }
         await writer.write(encoder.encode(`data: ${data}\n\n`));
+        return 0;
       },
 
       onStreamEnd: async (writer, encoder) => {
@@ -215,7 +224,7 @@ export class StreamOptimizer {
         return { blocks: parts, remaining };
       },
 
-      processBlock: async (block, writer, encoder, delay, isStreamEnding) => {
+      processBlock: async (block, writer, encoder, delay, isStreamEnding, passthrough): Promise<number> => {
         let eventType = '';
         let dataStr = '';
         for (const line of block.split('\n')) {
@@ -223,22 +232,25 @@ export class StreamOptimizer {
           else if (line.startsWith('data: ')) dataStr = line.slice(6);
         }
 
-        // Apply typewriter to text_delta only
         if (eventType === 'content_block_delta' && dataStr) {
           try {
             const jsonData = JSON.parse(dataStr);
-            if (jsonData.delta?.type === 'text_delta' && jsonData.delta?.text) {
+            const textContent = jsonData.delta?.type === 'text_delta' ? jsonData.delta?.text : null;
+            if (textContent && !passthrough) {
               await this.sendCharByChar(
-                jsonData.delta.text,
+                textContent,
                 (char) => `event: ${eventType}\ndata: ${JSON.stringify({ ...jsonData, delta: { type: 'text_delta', text: char } })}\n\n`,
                 writer, encoder, delay, isStreamEnding
               );
-              return;
+              return textContent.length;
             }
-          } catch (e) { /* pass through */ }
+            await writer.write(encoder.encode(`event: ${eventType}\ndata: ${dataStr}\n\n`));
+            return textContent?.length || jsonData.delta?.partial_json?.length || 0;
+          } catch (e) { /* fall through */ }
         }
 
         await writer.write(encoder.encode(`event: ${eventType}\ndata: ${dataStr}\n\n`));
+        return 0;
       },
 
       formatError: (msg) => `event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'stream_error', message: msg } })}\n\n`,
