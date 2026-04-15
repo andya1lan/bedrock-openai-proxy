@@ -44,7 +44,8 @@ export default {
         const optimizer = new StreamOptimizer(config);
 
         const body: OpenAIRequest = await request.json();
-        
+        console.log(`[worker] /v1/chat/completions model=${body.model} stream=${body.stream}`);
+
         // Determine Streaming Mode
         const clientStream = body.stream === true;
         const upstreamStream = clientStream && config.enableStreaming;
@@ -154,6 +155,7 @@ export default {
         const optimizer = new StreamOptimizer(config);
 
         const body: AnthropicRequest = await request.json();
+        console.log(`[worker] /v1/messages model=${body.model} stream=${body.stream}`);
         const clientStream = body.stream === true;
         const upstreamStream = clientStream && config.enableStreaming;
 

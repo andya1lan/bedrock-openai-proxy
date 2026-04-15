@@ -34,9 +34,8 @@ export class BedrockService {
       'Accept': 'application/json',
     });
 
-    if (this.config.debugLog) {
-      console.log(`[BedrockService] callForAnthropic URL: ${url}`);
-    }
+    console.log(`[bedrock] request model=${req.modelId} method=${method} size=${body.length}`);
+    if (this.config.debugLog) console.log(`[bedrock] url=${url}`);
 
     const signedOptions = await this.auth.signRequest(url, {
       method: 'POST',
@@ -76,7 +75,7 @@ export class BedrockService {
       });
     } else {
       const data = await response.json();
-      if (this.config.debugLog) console.log('[BedrockService] callForAnthropic JSON:', JSON.stringify(data, null, 2));
+      if (this.config.debugLog) console.log(`[bedrock] response type=json keys=${Object.keys(data).join(',')}`);
       const anthropicResp = this.converter.bedrockToAnthropicResponse(data, responseModel);
       return new Response(JSON.stringify(anthropicResp), {
         headers: { 'Content-Type': 'application/json' }
@@ -89,7 +88,8 @@ export class BedrockService {
       await outputStream.close();
       return;
     }
-    if (this.config.debugLog) console.log('[BedrockService] Starting Anthropic EventStream processing');
+    const streamStart = Date.now();
+    let eventCount = 0;
 
     const reader = inputStream.getReader();
     const writer = outputStream.getWriter();
@@ -125,6 +125,8 @@ export class BedrockService {
                 const jsonText = new TextDecoder().decode(payloadBlock);
                 const eventJson = JSON.parse(jsonText);
                 const eventType = headers[':event-type'];
+                eventCount++;
+                if (this.config.debugLog) console.log(`[bedrock] event type=${eventType} size=${jsonText.length}`);
                 const wrappedEvent: any = {};
                 if (eventType) wrappedEvent[eventType] = eventJson;
 
@@ -200,6 +202,7 @@ export class BedrockService {
       console.error("Anthropic EventStream processing error", e);
       await writer.write(encoder.encode(`event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'api_error', message: (e as Error).message } })}\n\n`));
     } finally {
+      console.log(`[bedrock] anthropic_stream events=${eventCount} duration=${Date.now() - streamStart}ms`);
       await writer.close();
     }
   }
@@ -273,10 +276,8 @@ export class BedrockService {
 
     // ... (Auth remains same) ...
      // Auth Sign
-    if (this.config.debugLog) {
-        console.log(`[BedrockService] Calling URL: ${url}`);
-        console.log(`[BedrockService] Request Body: ${body}`);
-    }
+    console.log(`[bedrock] request model=${req.modelId} method=${method} size=${body.length}`);
+    if (this.config.debugLog) console.log(`[bedrock] url=${url}`);
 
     const signedOptions = await this.auth.signRequest(url, {
         method: 'POST',
@@ -299,10 +300,8 @@ export class BedrockService {
     if (stream) {
         // Check if response is actually JSON (fallback from proxy)
         const contentType = response.headers.get('content-type') || '';
-        if (this.config.debugLog) console.log(`[BedrockService] Response Content-Type: ${contentType}`);
-
         if (contentType.includes('application/json')) {
-            if (this.config.debugLog) console.log('[BedrockService] Proxy returned JSON for stream request. Simulating stream.');
+            if (this.config.debugLog) console.log('[bedrock] proxy fallback: simulating stream from JSON');
             const data = await response.json();
             const openaiResp = this.converter.bedrockToOpenaiResponse(data, req.modelId);
             return this.simulateStreamResponse(openaiResp);
@@ -319,7 +318,7 @@ export class BedrockService {
     } else {
         // Handle JSON Response
         const data = await response.json();
-        if (this.config.debugLog) console.log('[BedrockService] Response JSON:', JSON.stringify(data, null, 2));
+        if (this.config.debugLog) console.log(`[bedrock] response type=json keys=${Object.keys(data).join(',')}`);
 
         // Convert Bedrock Response to OpenAI Response
         const openaiResp = this.converter.bedrockToOpenaiResponse(data, req.modelId);
@@ -331,38 +330,25 @@ export class BedrockService {
   
   async processEventStream(inputStream: ReadableStream | null, outputStream: WritableStream, modelId: string) {
       if (!inputStream) {
-          if (this.config.debugLog) console.log('[BedrockService] processEventStream: inputStream is null');
+          console.warn('[bedrock] processEventStream: null input stream');
           return;
       }
-      if (this.config.debugLog) console.log('[BedrockService] Starting to process EventStream');
+      const streamStart = Date.now();
+      let eventCount = 0;
 
       const reader = inputStream.getReader();
       const writer = outputStream.getWriter();
       const encoder = new TextEncoder();
-      
+
       let buffer: any = new Uint8Array(0);
       const id = `chatcmpl-${Date.now()}`;
 
       try {
           while (true) {
               const { done, value } = await reader.read();
-              if (done) {
-                  if (this.config.debugLog) console.log('[BedrockService] Stream read done');
-                  break;
-              }
+              if (done) break;
               if (value) {
                   const chunk = value as any;
-                  if (this.config.debugLog) {
-                     console.log(`[BedrockService] Received chunk size: ${chunk.length}`);
-                     // Optional: print hex of first few bytes to check if it looks like EventStream
-                     // Prelude: 4 bytes TotalLen, 4 bytes HeaderLen.
-                     if (chunk.length >= 8) {
-                        const view = new DataView(chunk.buffer, chunk.byteOffset, 8);
-                        const totalLen = view.getUint32(0, false);
-                        const headerLen = view.getUint32(4, false);
-                        console.log(`[BedrockService] Chunk Preview - TotalLen: ${totalLen}, HeaderLen: ${headerLen}`);
-                     }
-                  }
                   buffer = this.concat(buffer, chunk);
                   
                   // Try to parse EventStream messages from buffer
@@ -379,43 +365,28 @@ export class BedrockService {
                       const headersBlock = messageData.slice(12, 12 + headerLen);
                       const payloadBlock = messageData.slice(12 + headerLen, totalLen - 4); // Exclude Message CRC
                       
-                      // Parse Headers to find 'content-type'
                       const headers = this.parseEventStreamHeaders(headersBlock);
-                      if (this.config.debugLog) console.log(`[BedrockService] Parsed Headers:`, JSON.stringify(headers));
-                      
+
                       if (headers[':message-type'] === 'event') {
                            if (headers[':content-type'] === 'application/json') {
                                const jsonText = new TextDecoder().decode(payloadBlock);
-                               if (this.config.debugLog) console.log(`[BedrockService] Event JSON: ${jsonText}`);
-                               
                                const eventJson = JSON.parse(jsonText);
-                               
-                               // Fix: Converter expects { messageStart: ... } but we only have payload.
-                               // Wrap it using the event-type header.
                                const eventType = headers[':event-type'];
+                               eventCount++;
+                               if (this.config.debugLog) console.log(`[bedrock] event type=${eventType} size=${jsonText.length}`);
                                const wrappedEvent: any = {};
                                if (eventType) {
                                    wrappedEvent[eventType] = eventJson;
                                }
-                               
-                               // Convert to OpenAI Chunk
                                const chunk = this.converter.bedrockToOpenaiChunk(wrappedEvent, modelId, id);
                                if (chunk) {
-                                   if (this.config.debugLog) console.log(`[BedrockService] Converted Chunk:`, JSON.stringify(chunk));
                                    await writer.write(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`));
-                               } else {
-                                   if (this.config.debugLog) console.log(`[BedrockService] Converter returned null for event: ${eventType}`);
                                }
-                           } else {
-                               if (this.config.debugLog) console.log(`[BedrockService] Skipping non-json content-type: ${headers[':content-type']}`);
                            }
-                      } else {
-                          if (this.config.debugLog) console.log(`[BedrockService] Skipping non-event message-type: ${headers[':message-type']}`);
-                          if (headers[':message-type'] === 'exception') {
-                               const jsonText = new TextDecoder().decode(payloadBlock);
-                               console.error('Bedrock Stream Exception:', jsonText);
-                               throw new Error(`Bedrock Stream Exception: ${jsonText}`);
-                          }
+                      } else if (headers[':message-type'] === 'exception') {
+                          const jsonText = new TextDecoder().decode(payloadBlock);
+                          console.error('[bedrock] stream_exception:', jsonText);
+                          throw new Error(`Bedrock Stream Exception: ${jsonText}`);
                       }
                   }
               }
@@ -432,6 +403,7 @@ export class BedrockService {
           };
           await writer.write(encoder.encode(`data: ${JSON.stringify(errChunk)}\n\n`));
       } finally {
+          console.log(`[bedrock] openai_stream events=${eventCount} duration=${Date.now() - streamStart}ms`);
           await writer.close();
       }
   }
@@ -525,9 +497,7 @@ export class BedrockService {
           url = `https://bedrock.${this.config.awsRegion}.amazonaws.com/foundation-models`;
       }
 
-      if (this.config.debugLog) {
-          console.log(`[BedrockService] Listing Models from URL: ${url}`);
-      }
+      if (this.config.debugLog) console.log(`[bedrock] listModels url=${url}`);
 
       const headers = new Headers({
           'Content-Type': 'application/json',
@@ -546,9 +516,7 @@ export class BedrockService {
       }
 
       const data = await response.json();
-      if (this.config.debugLog) {
-          console.log(`[BedrockService] listModels response:`, JSON.stringify(data, null, 2));
-      }
+      if (this.config.debugLog) console.log(`[bedrock] listModels count=${data.modelSummaries?.length ?? '?'}`);
       return data;
   }
 
