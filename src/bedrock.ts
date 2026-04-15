@@ -4,6 +4,44 @@ import { shadowFetch } from './fetch';
 import { BedrockConverseRequest } from './types';
 import { Converter } from './converter';
 
+class StreamBuffer {
+  private buf: Uint8Array;
+  private pos = 0;
+
+  constructor(initialCapacity = 16384) {
+    this.buf = new Uint8Array(initialCapacity);
+  }
+
+  get length() { return this.pos; }
+
+  append(data: Uint8Array) {
+    const needed = this.pos + data.length;
+    if (needed > this.buf.length) {
+      const newBuf = new Uint8Array(Math.max(needed, this.buf.length * 2));
+      newBuf.set(this.buf.subarray(0, this.pos));
+      this.buf = newBuf;
+    }
+    this.buf.set(data, this.pos);
+    this.pos += data.length;
+  }
+
+  getUint32(offset: number): number {
+    return new DataView(this.buf.buffer, this.buf.byteOffset + offset, 4).getUint32(0, false);
+  }
+
+  slice(start: number, end: number): Uint8Array {
+    return this.buf.slice(start, end);
+  }
+
+  consume(n: number) {
+    const remaining = this.pos - n;
+    if (remaining > 0) {
+      this.buf.copyWithin(0, n, this.pos);
+    }
+    this.pos = remaining;
+  }
+}
+
 export class BedrockService {
   config: Config;
   auth: Auth;
@@ -95,7 +133,7 @@ export class BedrockService {
     const writer = outputStream.getWriter();
     const encoder = new TextEncoder();
 
-    let buffer: any = new Uint8Array(0);
+    const buffer = new StreamBuffer();
     const msgId = `msg_${Date.now()}`;
     const startedBlocks = new Set<number>(); // Track which content block indices have been started
     let stashedFinalEvents: { event: string; data: any }[] = []; // Buffer message_delta/message_stop until metadata arrives
@@ -105,14 +143,14 @@ export class BedrockService {
         const { done, value } = await reader.read();
         if (done) break;
         if (value) {
-          buffer = this.concat(buffer, value as any);
+          buffer.append(value as Uint8Array);
 
           while (buffer.length >= 12) {
-            const totalLen = new DataView(buffer.buffer, buffer.byteOffset, 4).getUint32(0, false);
+            const totalLen = buffer.getUint32(0);
             if (buffer.length < totalLen) break;
 
             const messageData = buffer.slice(0, totalLen);
-            buffer = buffer.slice(totalLen);
+            buffer.consume(totalLen);
 
             const headerLen = new DataView(messageData.buffer, messageData.byteOffset + 4, 4).getUint32(0, false);
             const headersBlock = messageData.slice(12, 12 + headerLen);
@@ -340,7 +378,7 @@ export class BedrockService {
       const writer = outputStream.getWriter();
       const encoder = new TextEncoder();
 
-      let buffer: any = new Uint8Array(0);
+      const buffer = new StreamBuffer();
       const id = `chatcmpl-${Date.now()}`;
 
       try {
@@ -349,15 +387,15 @@ export class BedrockService {
               if (done) break;
               if (value) {
                   const chunk = value as any;
-                  buffer = this.concat(buffer, chunk);
-                  
+                  buffer.append(chunk as Uint8Array);
+
                   // Try to parse EventStream messages from buffer
                   while (buffer.length >= 12) { // Min prelude size
-                      const totalLen = new DataView(buffer.buffer, buffer.byteOffset, 4).getUint32(0, false);
+                      const totalLen = buffer.getUint32(0);
                       if (buffer.length < totalLen) break; // Wait for more data
-                      
+
                       const messageData = buffer.slice(0, totalLen);
-                      buffer = buffer.slice(totalLen);
+                      buffer.consume(totalLen);
                       
                       const headerLen = new DataView(messageData.buffer, messageData.byteOffset + 4, 4).getUint32(0, false);
                       // const preludeCrc = ...
@@ -406,13 +444,6 @@ export class BedrockService {
           console.log(`[bedrock] openai_stream events=${eventCount} duration=${Date.now() - streamStart}ms`);
           await writer.close();
       }
-  }
-  
-  concat(a: Uint8Array, b: Uint8Array): Uint8Array {
-      const res = new Uint8Array(a.length + b.length);
-      res.set(a as any);
-      res.set(b as any, a.length);
-      return res;
   }
   
   parseEventStreamHeaders(buffer: Uint8Array): Record<string, string> {
