@@ -287,13 +287,14 @@ describe('BedrockService - Anthropic EventStream Processing', () => {
     const output = await readAll(outRead);
     const events = parseSSE(output);
 
-    // messageStop produces a message_delta, metadata produces another
+    // messageStop's message_delta is merged with metadata usage;
+    // metadata's empty-delta message_delta is filtered out (would violate protocol order after message_stop)
     const deltaEvents = events.filter(e => e.event === 'message_delta');
-    expect(deltaEvents.length).toBe(2);
+    expect(deltaEvents.length).toBe(1);
 
-    const usageDelta = deltaEvents.find(e => e.data.usage?.input_tokens === 10);
-    expect(usageDelta).toBeDefined();
-    expect(usageDelta!.data.usage.output_tokens).toBe(22);
+    expect(deltaEvents[0].data.delta.stop_reason).toBe('end_turn');
+    expect(deltaEvents[0].data.usage.input_tokens).toBe(10);
+    expect(deltaEvents[0].data.usage.output_tokens).toBe(22);
   });
 });
 
