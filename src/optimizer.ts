@@ -5,7 +5,7 @@ interface SSEFormatHandler {
   /** Split buffered text into complete blocks + remaining. */
   splitBlocks(buffer: string): { blocks: string[]; remaining: string };
   /** Process a single SSE block: extract text, apply typewriter, or passthrough. */
-  processBlock(block: string, writer: WritableStreamDefaultWriter, encoder: TextEncoder, delay: number, isStreamEnding: boolean, passthrough: boolean): Promise<number>;
+  processBlock(block: string, writer: WritableStreamDefaultWriter, encoder: TextEncoder, delay: number, isStreamEnding: boolean, typewriterBudget: number): Promise<number>;
   /** Called when the stream ends, after flushing the buffer. */
   onStreamEnd?(writer: WritableStreamDefaultWriter, encoder: TextEncoder): Promise<void>;
   /** Error event format */
@@ -75,7 +75,7 @@ export class StreamOptimizer {
             const { blocks } = handler.splitBlocks(buffer + '\n\n'); // force-terminate
             for (const block of blocks) {
               if (block.trim()) {
-                const contentLen = await handler.processBlock(block, writer, encoder, this.minDelay, true, totalContentOutput >= this.typewriterThreshold);
+                const contentLen = await handler.processBlock(block, writer, encoder, this.minDelay, true, Math.max(0, this.typewriterThreshold - totalContentOutput));
                 totalContentOutput += contentLen;
               }
             }
@@ -113,7 +113,7 @@ export class StreamOptimizer {
 
           for (const block of blocks) {
             if (block.trim()) {
-              const contentLen = await handler.processBlock(block, writer, encoder, currentDelay, isStreamEnding, totalContentOutput >= this.typewriterThreshold);
+              const contentLen = await handler.processBlock(block, writer, encoder, currentDelay, isStreamEnding, Math.max(0, this.typewriterThreshold - totalContentOutput));
               totalContentOutput += contentLen;
             }
           }
@@ -174,7 +174,7 @@ export class StreamOptimizer {
         return { blocks: lines, remaining };
       },
 
-      processBlock: async (line, writer, encoder, delay, isStreamEnding, passthrough): Promise<number> => {
+      processBlock: async (line, writer, encoder, delay, isStreamEnding, typewriterBudget): Promise<number> => {
         if (!line.trim()) {
           await writer.write(encoder.encode('\n'));
           return 0;
@@ -190,12 +190,17 @@ export class StreamOptimizer {
           const jsonData = JSON.parse(data);
           const content = jsonData.choices?.[0]?.delta?.content;
           if (content) {
-            if (!passthrough) {
+            if (typewriterBudget > 0) {
+              const twLen = Math.min(content.length, typewriterBudget);
               await this.sendCharByChar(
-                content,
+                content.substring(0, twLen),
                 (char) => `data: ${JSON.stringify({ ...jsonData, choices: [{ ...jsonData.choices[0], delta: { content: char } }] })}\n\n`,
                 writer, encoder, delay, isStreamEnding
               );
+              if (twLen < content.length) {
+                const rest = { ...jsonData, choices: [{ ...jsonData.choices[0], delta: { content: content.substring(twLen) } }] };
+                await writer.write(encoder.encode(`data: ${JSON.stringify(rest)}\n\n`));
+              }
             } else {
               await writer.write(encoder.encode(`data: ${JSON.stringify(jsonData)}\n\n`));
             }
@@ -224,7 +229,7 @@ export class StreamOptimizer {
         return { blocks: parts, remaining };
       },
 
-      processBlock: async (block, writer, encoder, delay, isStreamEnding, passthrough): Promise<number> => {
+      processBlock: async (block, writer, encoder, delay, isStreamEnding, typewriterBudget): Promise<number> => {
         let eventType = '';
         let dataStr = '';
         for (const line of block.split('\n')) {
@@ -236,12 +241,16 @@ export class StreamOptimizer {
           try {
             const jsonData = JSON.parse(dataStr);
             const textContent = jsonData.delta?.type === 'text_delta' ? jsonData.delta?.text : null;
-            if (textContent && !passthrough) {
+            if (textContent && typewriterBudget > 0) {
+              const twLen = Math.min(textContent.length, typewriterBudget);
               await this.sendCharByChar(
-                textContent,
+                textContent.substring(0, twLen),
                 (char) => `event: ${eventType}\ndata: ${JSON.stringify({ ...jsonData, delta: { type: 'text_delta', text: char } })}\n\n`,
                 writer, encoder, delay, isStreamEnding
               );
+              if (twLen < textContent.length) {
+                await writer.write(encoder.encode(`event: ${eventType}\ndata: ${JSON.stringify({ ...jsonData, delta: { type: 'text_delta', text: textContent.substring(twLen) } })}\n\n`));
+              }
               return textContent.length;
             }
             await writer.write(encoder.encode(`event: ${eventType}\ndata: ${dataStr}\n\n`));
