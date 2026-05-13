@@ -121,6 +121,27 @@ describe('Converter', () => {
       });
     });
 
+    it('should convert thinking blocks to Bedrock reasoningContent', () => {
+      const req: AnthropicRequest = {
+        model: 'claude-sonnet-4',
+        max_tokens: 1024,
+        messages: [{
+          role: 'assistant',
+          content: [
+            { type: 'thinking', thinking: 'Let me reason', signature: 'sig_123' },
+            { type: 'redacted_thinking', data: 'opaque_blob' },
+            { type: 'text', text: 'Done' },
+          ],
+        }],
+      };
+      const result = converter.anthropicToBedrockRequest(req);
+      expect(result.messages[0].content).toEqual([
+        { reasoningContent: { reasoningText: { text: 'Let me reason', signature: 'sig_123' } } },
+        { reasoningContent: { redactedContent: 'opaque_blob' } },
+        { text: 'Done' },
+      ]);
+    });
+
     it('should convert tool_use and tool_result blocks', () => {
       const req: AnthropicRequest = {
         model: 'claude-sonnet-4',
@@ -238,6 +259,19 @@ describe('Converter', () => {
       expect(result.additionalModelRequestFields).toEqual({ top_k: 40 });
     });
 
+    it('should map thinking config to additionalModelRequestFields', () => {
+      const req: AnthropicRequest = {
+        model: 'claude-sonnet-4',
+        max_tokens: 4096,
+        thinking: { type: 'enabled', budget_tokens: 1024 },
+        messages: [{ role: 'user', content: 'Think carefully' }],
+      };
+      const result = converter.anthropicToBedrockRequest(req);
+      expect(result.additionalModelRequestFields).toEqual({
+        thinking: { type: 'enabled', budget_tokens: 1024 },
+      });
+    });
+
     it('should map temperature, top_p, stop_sequences', () => {
       const req: AnthropicRequest = {
         model: 'claude-sonnet-4',
@@ -305,6 +339,29 @@ describe('Converter', () => {
       }]);
       expect(result.stop_reason).toBe('tool_use');
     });
+
+    it('should convert reasoningContent response to thinking blocks', () => {
+      const bedrockData = {
+        output: {
+          message: {
+            role: 'assistant',
+            content: [
+              { reasoningContent: { reasoningText: { text: 'Let me reason', signature: 'sig_123' } } },
+              { reasoningContent: { redactedContent: 'opaque_blob' } },
+              { text: 'Final answer' },
+            ],
+          },
+        },
+        stopReason: 'end_turn',
+        usage: { inputTokens: 10, outputTokens: 20 },
+      };
+      const result = converter.bedrockToAnthropicResponse(bedrockData, 'claude-sonnet-4');
+      expect(result.content).toEqual([
+        { type: 'thinking', thinking: 'Let me reason', signature: 'sig_123' },
+        { type: 'redacted_thinking', data: 'opaque_blob' },
+        { type: 'text', text: 'Final answer' },
+      ]);
+    });
   });
 
   // ==================== Bedrock → Anthropic Stream Events ====================
@@ -357,6 +414,20 @@ describe('Converter', () => {
         model, msgId
       );
       expect(events[0].data.delta).toEqual({ type: 'input_json_delta', partial_json: '{"city":' });
+    });
+
+    it('should convert contentBlockDelta with reasoningContent', () => {
+      const thinkingEvents = converter.bedrockToAnthropicStreamEvents(
+        { contentBlockDelta: { contentBlockIndex: 0, delta: { reasoningContent: { text: 'Let me reason' } } } },
+        model, msgId
+      );
+      expect(thinkingEvents[0].data.delta).toEqual({ type: 'thinking_delta', thinking: 'Let me reason' });
+
+      const signatureEvents = converter.bedrockToAnthropicStreamEvents(
+        { contentBlockDelta: { contentBlockIndex: 0, delta: { reasoningContent: { signature: 'sig_123' } } } },
+        model, msgId
+      );
+      expect(signatureEvents[0].data.delta).toEqual({ type: 'signature_delta', signature: 'sig_123' });
     });
 
     it('should convert contentBlockStop', () => {

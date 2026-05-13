@@ -207,6 +207,35 @@ describe('BedrockService - Anthropic EventStream Processing', () => {
     expect(deltaEvents[0].data.delta.text).toBe('Hello');
   });
 
+  it('should synthesize thinking content_block_start for reasoningContent deltas', async () => {
+    const messages = concat(
+      buildEventStreamMessage('messageStart', { role: 'assistant' }),
+      buildEventStreamMessage('contentBlockDelta', { contentBlockIndex: 0, delta: { reasoningContent: { text: 'Let me reason' } } }),
+      buildEventStreamMessage('contentBlockDelta', { contentBlockIndex: 0, delta: { reasoningContent: { signature: 'sig_123' } } }),
+      buildEventStreamMessage('contentBlockStop', { contentBlockIndex: 0 }),
+      buildEventStreamMessage('messageStop', { stopReason: 'end_turn' }),
+    );
+
+    const { readable: input, writable: inputW } = new TransformStream();
+    const inputWriter = inputW.getWriter();
+    inputWriter.write(messages);
+    inputWriter.close();
+
+    const { readable: outRead, writable: outWrite } = new TransformStream();
+    service.processEventStreamAnthropic(input, outWrite, 'claude-sonnet-4');
+
+    const output = await readAll(outRead);
+    const events = parseSSE(output);
+
+    const startEvents = events.filter(e => e.event === 'content_block_start');
+    expect(startEvents).toHaveLength(1);
+    expect(startEvents[0].data.content_block).toEqual({ type: 'thinking', thinking: '' });
+
+    const deltaEvents = events.filter(e => e.event === 'content_block_delta');
+    expect(deltaEvents[0].data.delta).toEqual({ type: 'thinking_delta', thinking: 'Let me reason' });
+    expect(deltaEvents[1].data.delta).toEqual({ type: 'signature_delta', signature: 'sig_123' });
+  });
+
   it('should NOT synthesize content_block_start for tool_use deltas', async () => {
     // Bedrock skips contentBlockStart but sends a tool_use delta
     const messages = concat(
@@ -369,5 +398,35 @@ describe('BedrockService - simulateAnthropicStream', () => {
     const toolDelta = deltas.find(d => d.data.delta.type === 'input_json_delta');
     expect(toolDelta).toBeDefined();
     expect(toolDelta!.data.delta.partial_json).toBe('{"city":"Tokyo"}');
+  });
+
+  it('should simulate thinking content blocks', async () => {
+    const anthropicResp = {
+      id: 'msg_test',
+      type: 'message',
+      role: 'assistant',
+      content: [
+        { type: 'thinking', thinking: 'Let me reason', signature: 'sig_123' },
+        { type: 'redacted_thinking', data: 'opaque_blob' },
+        { type: 'text', text: 'Final answer' },
+      ],
+      model: 'claude-sonnet-4',
+      stop_reason: 'end_turn',
+      usage: { input_tokens: 10, output_tokens: 20 },
+    };
+
+    const response = service.simulateAnthropicStream(anthropicResp);
+    const output = await readAll(response.body!);
+    const events = parseSSE(output);
+
+    const startEvents = events.filter(e => e.event === 'content_block_start');
+    expect(startEvents[0].data.content_block).toEqual({ type: 'thinking', thinking: '' });
+    expect(startEvents[1].data.content_block).toEqual({ type: 'redacted_thinking', data: 'opaque_blob' });
+    expect(startEvents[2].data.content_block).toEqual({ type: 'text', text: '' });
+
+    const deltaEvents = events.filter(e => e.event === 'content_block_delta');
+    expect(deltaEvents[0].data.delta).toEqual({ type: 'thinking_delta', thinking: 'Let me reason' });
+    expect(deltaEvents[1].data.delta).toEqual({ type: 'signature_delta', signature: 'sig_123' });
+    expect(deltaEvents[2].data.delta).toEqual({ type: 'text_delta', text: 'Final answer' });
   });
 });

@@ -112,7 +112,7 @@ export class BedrockService {
         headers: { 'Content-Type': 'text/event-stream' }
       });
     } else {
-      const data = await response.json();
+      const data: any = await response.json();
       if (this.config.debugLog) console.log(`[bedrock] response type=json keys=${Object.keys(data).join(',')}`);
       const anthropicResp = this.converter.bedrockToAnthropicResponse(data, responseModel);
       return new Response(JSON.stringify(anthropicResp), {
@@ -181,7 +181,12 @@ export class BedrockService {
                   const isToolUse = !!eventJson.delta?.toolUse;
                   if (!startedBlocks.has(idx) && !isToolUse) {
                     startedBlocks.add(idx);
-                    const syntheticBlock = { type: 'text', text: '' };
+                    let syntheticBlock: any = { type: 'text', text: '' };
+                    if (eventJson.delta?.reasoningContent?.redactedContent !== undefined) {
+                      syntheticBlock = { type: 'redacted_thinking', data: eventJson.delta.reasoningContent.redactedContent };
+                    } else if (eventJson.delta?.reasoningContent) {
+                      syntheticBlock = { type: 'thinking', thinking: '' };
+                    }
                     await writer.write(encoder.encode(`event: content_block_start\ndata: ${JSON.stringify({
                       type: 'content_block_start', index: idx, content_block: syntheticBlock
                     })}\n\n`));
@@ -263,6 +268,16 @@ export class BedrockService {
             await writer.write(encoder.encode(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: i, content_block: { type: 'text', text: '' } })}\n\n`));
             await writer.write(encoder.encode(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: i, delta: { type: 'text_delta', text: block.text } })}\n\n`));
             await writer.write(encoder.encode(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: i })}\n\n`));
+          } else if (block.type === 'thinking') {
+            await writer.write(encoder.encode(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: i, content_block: { type: 'thinking', thinking: '' } })}\n\n`));
+            await writer.write(encoder.encode(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: i, delta: { type: 'thinking_delta', thinking: block.thinking } })}\n\n`));
+            if (block.signature) {
+              await writer.write(encoder.encode(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: i, delta: { type: 'signature_delta', signature: block.signature } })}\n\n`));
+            }
+            await writer.write(encoder.encode(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: i })}\n\n`));
+          } else if (block.type === 'redacted_thinking') {
+            await writer.write(encoder.encode(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: i, content_block: { type: 'redacted_thinking', data: block.data } })}\n\n`));
+            await writer.write(encoder.encode(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: i })}\n\n`));
           } else if (block.type === 'tool_use') {
             await writer.write(encoder.encode(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: i, content_block: { type: 'tool_use', id: block.id, name: block.name, input: {} } })}\n\n`));
             await writer.write(encoder.encode(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: i, delta: { type: 'input_json_delta', partial_json: JSON.stringify(block.input) } })}\n\n`));
@@ -340,7 +355,7 @@ export class BedrockService {
         const contentType = response.headers.get('content-type') || '';
         if (contentType.includes('application/json')) {
             if (this.config.debugLog) console.log('[bedrock] proxy fallback: simulating stream from JSON');
-            const data = await response.json();
+            const data: any = await response.json();
             const openaiResp = this.converter.bedrockToOpenaiResponse(data, req.modelId);
             return this.simulateStreamResponse(openaiResp);
         }
@@ -355,7 +370,7 @@ export class BedrockService {
         });
     } else {
         // Handle JSON Response
-        const data = await response.json();
+        const data: any = await response.json();
         if (this.config.debugLog) console.log(`[bedrock] response type=json keys=${Object.keys(data).join(',')}`);
 
         // Convert Bedrock Response to OpenAI Response
@@ -546,7 +561,7 @@ export class BedrockService {
           throw new Error(`Bedrock ListModels Error ${response.status}: ${errText}`);
       }
 
-      const data = await response.json();
+      const data: any = await response.json();
       if (this.config.debugLog) console.log(`[bedrock] listModels count=${data.modelSummaries?.length ?? '?'}`);
       return data;
   }

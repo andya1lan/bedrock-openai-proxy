@@ -452,7 +452,10 @@ export class Converter {
     // Additional fields (top_k)
     let additionalModelRequestFields: any = undefined;
     if (req.top_k !== undefined) {
-      additionalModelRequestFields = { top_k: req.top_k };
+      additionalModelRequestFields = { ...additionalModelRequestFields, top_k: req.top_k };
+    }
+    if (req.thinking !== undefined) {
+      additionalModelRequestFields = { ...additionalModelRequestFields, thinking: req.thinking };
     }
 
     return {
@@ -474,6 +477,15 @@ export class Converter {
       switch (part.type) {
         case 'text':
           blocks.push({ text: part.text });
+          break;
+        case 'thinking': {
+          const reasoningText: any = { text: part.thinking };
+          if (part.signature) reasoningText.signature = part.signature;
+          blocks.push({ reasoningContent: { reasoningText } });
+          break;
+        }
+        case 'redacted_thinking':
+          blocks.push({ reasoningContent: { redactedContent: part.data } });
           break;
         case 'image':
           if (part.source.type !== 'base64') {
@@ -530,6 +542,17 @@ export class Converter {
       for (const block of data.output.message.content) {
         if (block.text) {
           content.push({ type: 'text', text: block.text });
+        } else if (block.reasoningContent) {
+          const reasoning = block.reasoningContent;
+          if (reasoning.reasoningText) {
+            content.push({
+              type: 'thinking',
+              thinking: reasoning.reasoningText.text || '',
+              ...(reasoning.reasoningText.signature ? { signature: reasoning.reasoningText.signature } : {})
+            });
+          } else if (reasoning.redactedContent !== undefined) {
+            content.push({ type: 'redacted_thinking', data: reasoning.redactedContent });
+          }
         } else if (block.toolUse) {
           content.push({
             type: 'tool_use',
@@ -597,6 +620,10 @@ export class Converter {
       let contentBlock: any;
       if (start?.toolUse) {
         contentBlock = { type: 'tool_use', id: start.toolUse.toolUseId, name: this.toolNameMapper.decode(start.toolUse.name), input: {} };
+      } else if (start?.reasoningContent?.redactedContent !== undefined) {
+        contentBlock = { type: 'redacted_thinking', data: start.reasoningContent.redactedContent };
+      } else if (start?.reasoningContent) {
+        contentBlock = { type: 'thinking', thinking: '' };
       } else {
         contentBlock = { type: 'text', text: '' };
       }
@@ -615,6 +642,10 @@ export class Converter {
         anthropicDelta = { type: 'text_delta', text: delta.text };
       } else if (delta?.toolUse) {
         anthropicDelta = { type: 'input_json_delta', partial_json: delta.toolUse.input };
+      } else if (delta?.reasoningContent?.text !== undefined) {
+        anthropicDelta = { type: 'thinking_delta', thinking: delta.reasoningContent.text };
+      } else if (delta?.reasoningContent?.signature !== undefined) {
+        anthropicDelta = { type: 'signature_delta', signature: delta.reasoningContent.signature };
       } else {
         return events;
       }
