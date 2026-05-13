@@ -306,11 +306,11 @@ export class BedrockService {
   async call(req: BedrockConverseRequest, stream: boolean): Promise<Response> {
     // Mod: For Proxy, user requested to use 'converse' even if streaming to see if it triggers stream or fallback
     // Original: const method = stream ? 'converse-stream' : 'converse';
-    // New Logic: 
+    // New Logic:
     const method = stream ? 'converse-stream' : 'converse';
-    
+
     // ... (URL construction logic remains same for 'method') ...
-    
+
     let url: string;
     const encodedModelId = encodeURIComponent(req.modelId);
     if (this.config.proxyEndpoint) {
@@ -361,10 +361,10 @@ export class BedrockService {
         }
 
         // Return a ReadableStream that yields parsed OpenAI Chunks
-        
+
         const { readable, writable } = new TransformStream();
         this.processEventStream(response.body, writable, req.modelId);
-        
+
         return new Response(readable, {
             headers: { 'Content-Type': 'text/event-stream' }
         });
@@ -380,7 +380,7 @@ export class BedrockService {
         });
     }
   }
-  
+
   async processEventStream(inputStream: ReadableStream | null, outputStream: WritableStream, modelId: string) {
       if (!inputStream) {
           console.warn('[bedrock] processEventStream: null input stream');
@@ -411,13 +411,13 @@ export class BedrockService {
 
                       const messageData = buffer.slice(0, totalLen);
                       buffer.consume(totalLen);
-                      
+
                       const headerLen = new DataView(messageData.buffer, messageData.byteOffset + 4, 4).getUint32(0, false);
                       // const preludeCrc = ...
-                      
+
                       const headersBlock = messageData.slice(12, 12 + headerLen);
                       const payloadBlock = messageData.slice(12 + headerLen, totalLen - 4); // Exclude Message CRC
-                      
+
                       const headers = this.parseEventStreamHeaders(headersBlock);
 
                       if (headers[':message-type'] === 'event') {
@@ -460,21 +460,21 @@ export class BedrockService {
           await writer.close();
       }
   }
-  
+
   parseEventStreamHeaders(buffer: Uint8Array): Record<string, string> {
       let offset = 0;
       const headers: Record<string, string> = {};
       const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
-      
+
       while (offset < buffer.length) {
           const nameLen = view.getUint8(offset);
           offset++;
           const name = new TextDecoder().decode(buffer.slice(offset, offset + nameLen));
           offset += nameLen;
-          
+
           const type = view.getUint8(offset);
           offset++;
-          
+
           if (type === 7) { // String
                const valLen = view.getUint16(offset, false);
                offset += 2;
@@ -485,7 +485,7 @@ export class BedrockService {
                // Skip other types (binary, etc for now)
                // Implementation for comprehensive parser is larger, but Bedrock usually sends strings for content-type
                // Just break loop if unknown to avoid infinite loop
-               break; 
+               break;
           }
       }
       return headers;
@@ -495,19 +495,19 @@ export class BedrockService {
     const { readable, writable } = new TransformStream();
     const writer = writable.getWriter();
     const encoder = new TextEncoder();
-    
+
     (async () => {
         // First chunk with role?
         const id = json.id || `chatcmpl-${Date.now()}`;
         const model = json.model;
-        
+
         // Chunk 1: Role
         const roleChunk = {
             id, object: 'chat.completion.chunk', created: Math.floor(Date.now()/1000), model,
             choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }]
         };
         await writer.write(encoder.encode(`data: ${JSON.stringify(roleChunk)}\n\n`));
-        
+
         // Chunk 2: Content
         const content = json.choices?.[0]?.message?.content || '';
         if (content) {
@@ -517,7 +517,7 @@ export class BedrockService {
             };
             await writer.write(encoder.encode(`data: ${JSON.stringify(contentChunk)}\n\n`));
         }
-        
+
         // Chunk 3: Finish
         const finishChunk = {
              id, object: 'chat.completion.chunk', created: Math.floor(Date.now()/1000), model,
