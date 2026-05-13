@@ -1,8 +1,47 @@
 import { OpenAIRequest, BedrockConverseRequest, OpenAIMessage, AnthropicRequest, AnthropicMessage, AnthropicContentBlock } from './types';
 import { Config } from './config';
 
+// Bedrock Converse API enforces toolSpec.name ≤ 64 chars at the gateway.
+// MCP tool names from clients can exceed this. Encode deterministically so
+// the same original name maps to the same encoded name across toolConfig,
+// history tool_use blocks, and multi-turn requests (each request constructs
+// a fresh Converter, so the reverse map is request-scoped — by design).
+class ToolNameMapper {
+  private orig2enc = new Map<string, string>();
+  private enc2orig = new Map<string, string>();
+
+  encode(name: string): string {
+    if (name.length <= 64) {
+      this.enc2orig.set(name, name);
+      return name;
+    }
+    const cached = this.orig2enc.get(name);
+    if (cached) return cached;
+    const prefix = name.slice(0, 55).replace(/[^a-zA-Z0-9_-]/g, '_');
+    const hash = fnv1a32hex(name);
+    const encoded = `${prefix}_${hash}`;
+    this.orig2enc.set(name, encoded);
+    this.enc2orig.set(encoded, name);
+    return encoded;
+  }
+
+  decode(name: string): string {
+    return this.enc2orig.get(name) ?? name;
+  }
+}
+
+function fnv1a32hex(s: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;
+  }
+  return h.toString(16).padStart(8, '0');
+}
+
 export class Converter {
   config: Config;
+  private toolNameMapper = new ToolNameMapper();
 
   constructor(config: Config) {
     this.config = config;
@@ -107,7 +146,7 @@ export class Converter {
             blocks.push({
                 toolUse: {
                     toolUseId: tc.id,
-                    name: tc.function.name,
+                    name: this.toolNameMapper.encode(tc.function.name),
                     input: JSON.parse(tc.function.arguments)
                 }
             });
@@ -178,7 +217,7 @@ export class Converter {
   convertTool(openaiTool: any): any {
       return {
           toolSpec: {
-              name: openaiTool.function.name,
+              name: this.toolNameMapper.encode(openaiTool.function.name),
               description: openaiTool.function.description,
               inputSchema: {
                   json: openaiTool.function.parameters
@@ -220,7 +259,7 @@ export class Converter {
                           id: toolUse.toolUseId,
                           type: 'function',
                           function: {
-                              name: toolUse.name,
+                              name: this.toolNameMapper.decode(toolUse.name),
                               arguments: ''
                           }
                       }]
@@ -298,7 +337,7 @@ export class Converter {
                 id: b.toolUse.toolUseId,
                 type: 'function',
                 function: {
-                    name: b.toolUse.name,
+                    name: this.toolNameMapper.decode(b.toolUse.name),
                     arguments: JSON.stringify(b.toolUse.input)
                 }
             }));
@@ -390,7 +429,7 @@ export class Converter {
       toolConfig = {
         tools: req.tools.map(t => ({
           toolSpec: {
-            name: t.name,
+            name: this.toolNameMapper.encode(t.name),
             description: t.description,
             inputSchema: { json: t.input_schema }
           }
@@ -405,7 +444,7 @@ export class Converter {
         } else if (req.tool_choice.type === 'any') {
           toolConfig.toolChoice = { any: {} };
         } else if (req.tool_choice.type === 'tool') {
-          toolConfig.toolChoice = { tool: { name: req.tool_choice.name } };
+          toolConfig.toolChoice = { tool: { name: this.toolNameMapper.encode(req.tool_choice.name) } };
         }
       }
     }
@@ -451,7 +490,7 @@ export class Converter {
           blocks.push({
             toolUse: {
               toolUseId: part.id,
-              name: part.name,
+              name: this.toolNameMapper.encode(part.name),
               input: part.input
             }
           });
@@ -495,7 +534,7 @@ export class Converter {
           content.push({
             type: 'tool_use',
             id: block.toolUse.toolUseId,
-            name: block.toolUse.name,
+            name: this.toolNameMapper.decode(block.toolUse.name),
             input: block.toolUse.input
           });
         }
@@ -557,7 +596,7 @@ export class Converter {
       const start = event.contentBlockStart.start;
       let contentBlock: any;
       if (start?.toolUse) {
-        contentBlock = { type: 'tool_use', id: start.toolUse.toolUseId, name: start.toolUse.name, input: {} };
+        contentBlock = { type: 'tool_use', id: start.toolUse.toolUseId, name: this.toolNameMapper.decode(start.toolUse.name), input: {} };
       } else {
         contentBlock = { type: 'text', text: '' };
       }

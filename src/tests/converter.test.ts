@@ -388,4 +388,184 @@ describe('Converter', () => {
       expect(events[0].data.usage).toEqual({ input_tokens: 10, output_tokens: 22 });
     });
   });
+
+  // ==================== Tool name length normalization (Bedrock 64-char limit) ====================
+
+  describe('tool name length normalization', () => {
+    // 68-char real MCP name from the bug report
+    const longName = 'mcp__plugin_chrome-devtools-mcp_chrome-devtools__get_console_message';
+    const shortName = 'get_weather';
+
+    it('passes short names through unchanged', async () => {
+      const c = new Converter(mockConfig);
+      const req: OpenAIRequest = {
+        model: 'claude-3-sonnet',
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [{ type: 'function', function: { name: shortName, parameters: {} } }],
+      };
+      const result = await c.openaiToBedrockRequest(req);
+      expect(result.toolConfig?.tools[0].toolSpec.name).toBe(shortName);
+    });
+
+    it('passes 64-char names through unchanged', async () => {
+      const c = new Converter(mockConfig);
+      const exact64 = 'a'.repeat(64);
+      const req: OpenAIRequest = {
+        model: 'claude-3-sonnet',
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [{ type: 'function', function: { name: exact64, parameters: {} } }],
+      };
+      const result = await c.openaiToBedrockRequest(req);
+      expect(result.toolConfig?.tools[0].toolSpec.name).toBe(exact64);
+    });
+
+    it('encodes long names to exactly 64 chars in safe alphabet', async () => {
+      const c = new Converter(mockConfig);
+      const req: OpenAIRequest = {
+        model: 'claude-3-sonnet',
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [{ type: 'function', function: { name: longName, parameters: {} } }],
+      };
+      const result = await c.openaiToBedrockRequest(req);
+      const encoded = result.toolConfig!.tools[0].toolSpec.name;
+      expect(encoded.length).toBe(64);
+      expect(encoded).toMatch(/^[a-zA-Z0-9_-]+$/);
+      expect(encoded).not.toBe(longName);
+    });
+
+    it('encoder is idempotent on the same Converter', async () => {
+      const c = new Converter(mockConfig);
+      const req: OpenAIRequest = {
+        model: 'claude-3-sonnet',
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [{ type: 'function', function: { name: longName, parameters: {} } }],
+      };
+      const r1 = await c.openaiToBedrockRequest(req);
+      const r2 = await c.openaiToBedrockRequest(req);
+      expect(r1.toolConfig!.tools[0].toolSpec.name).toBe(r2.toolConfig!.tools[0].toolSpec.name);
+    });
+
+    it('OpenAI round-trip: response decodes back to original long name', async () => {
+      const c = new Converter(mockConfig);
+      const req: OpenAIRequest = {
+        model: 'claude-3-sonnet',
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [{ type: 'function', function: { name: longName, parameters: {} } }],
+      };
+      const bedrockReq = await c.openaiToBedrockRequest(req);
+      const encoded = bedrockReq.toolConfig!.tools[0].toolSpec.name;
+
+      const bedrockResp = {
+        output: {
+          message: {
+            role: 'assistant',
+            content: [{ toolUse: { toolUseId: 't1', name: encoded, input: { x: 1 } } }],
+          },
+        },
+        stopReason: 'tool_use',
+        usage: { inputTokens: 5, outputTokens: 5 },
+      };
+      const openaiResp = c.bedrockToOpenaiResponse(bedrockResp, 'claude-3-sonnet');
+      expect(openaiResp.choices[0].message.tool_calls[0].function.name).toBe(longName);
+    });
+
+    it('Anthropic round-trip: response decodes back to original long name', () => {
+      const c = new Converter(mockConfig);
+      const req: AnthropicRequest = {
+        model: 'claude-sonnet-4',
+        max_tokens: 1024,
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [{ name: longName, input_schema: {} }],
+      };
+      const bedrockReq = c.anthropicToBedrockRequest(req);
+      const encoded = bedrockReq.toolConfig!.tools[0].toolSpec.name;
+
+      const bedrockResp = {
+        output: {
+          message: {
+            role: 'assistant',
+            content: [{ toolUse: { toolUseId: 't1', name: encoded, input: { x: 1 } } }],
+          },
+        },
+        stopReason: 'tool_use',
+        usage: { inputTokens: 5, outputTokens: 5 },
+      };
+      const anthropicResp = c.bedrockToAnthropicResponse(bedrockResp, 'claude-sonnet-4');
+      expect(anthropicResp.content[0].name).toBe(longName);
+    });
+
+    it('multi-turn replay: toolspec, history tool_use, tool_choice all encode identically', () => {
+      const c = new Converter(mockConfig);
+      const req: AnthropicRequest = {
+        model: 'claude-sonnet-4',
+        max_tokens: 1024,
+        messages: [
+          { role: 'user', content: 'use the tool' },
+          { role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: longName, input: {} }] },
+          { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }] },
+        ],
+        tools: [{ name: longName, input_schema: {} }],
+        tool_choice: { type: 'tool', name: longName },
+      };
+      const result = c.anthropicToBedrockRequest(req);
+      const toolspecName = result.toolConfig!.tools[0].toolSpec.name;
+      const historyName = result.messages[1].content[0].toolUse.name;
+      const choiceName = result.toolConfig!.toolChoice.tool.name;
+      expect(toolspecName.length).toBeLessThanOrEqual(64);
+      expect(toolspecName).toBe(historyName);
+      expect(toolspecName).toBe(choiceName);
+      expect(toolspecName).not.toBe(longName);
+    });
+
+    it('OpenAI streaming: contentBlockStart tool_use decodes back to original', async () => {
+      const c = new Converter(mockConfig);
+      const req: OpenAIRequest = {
+        model: 'claude-3-sonnet',
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [{ type: 'function', function: { name: longName, parameters: {} } }],
+      };
+      const bedrockReq = await c.openaiToBedrockRequest(req);
+      const encoded = bedrockReq.toolConfig!.tools[0].toolSpec.name;
+
+      const chunk = c.bedrockToOpenaiChunk(
+        { contentBlockStart: { contentBlockIndex: 0, start: { toolUse: { toolUseId: 't1', name: encoded } } } },
+        'claude-3-sonnet', 'chat-id'
+      );
+      expect(chunk.choices[0].delta.tool_calls[0].function.name).toBe(longName);
+    });
+
+    it('Anthropic streaming: contentBlockStart tool_use decodes back to original', () => {
+      const c = new Converter(mockConfig);
+      const req: AnthropicRequest = {
+        model: 'claude-sonnet-4',
+        max_tokens: 1024,
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [{ name: longName, input_schema: {} }],
+      };
+      const bedrockReq = c.anthropicToBedrockRequest(req);
+      const encoded = bedrockReq.toolConfig!.tools[0].toolSpec.name;
+
+      const events = c.bedrockToAnthropicStreamEvents(
+        { contentBlockStart: { contentBlockIndex: 0, start: { toolUse: { toolUseId: 't1', name: encoded } } } },
+        'claude-sonnet-4', 'msg-id'
+      );
+      expect(events[0].data.content_block.name).toBe(longName);
+    });
+
+    it('decode falls back verbatim for names never encoded by this Converter', () => {
+      const c = new Converter(mockConfig);
+      const bedrockResp = {
+        output: {
+          message: {
+            role: 'assistant',
+            content: [{ toolUse: { toolUseId: 't1', name: 'unmapped_name', input: {} } }],
+          },
+        },
+        stopReason: 'tool_use',
+        usage: { inputTokens: 1, outputTokens: 1 },
+      };
+      const result = c.bedrockToAnthropicResponse(bedrockResp, 'claude-sonnet-4');
+      expect(result.content[0].name).toBe('unmapped_name');
+    });
+  });
 });
